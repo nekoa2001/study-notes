@@ -58,9 +58,11 @@ const DB = {
   db: null,
   open() {
     return new Promise((res, rej) => {
-      const r = indexedDB.open('study-notes', 1);
-      r.onupgradeneeded = () => {
+      const r = indexedDB.open('study-notes', 2);
+      r.onupgradeneeded = (ev) => {
         const db = r.result;
+        if (ev.oldVersion < 2 && !db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs', { keyPath: 'id' });
+        if (ev.oldVersion >= 1) return;
         const items = db.createObjectStore('items', { keyPath: 'id' });
         items.createIndex('parentId', 'parentId');
         const pages = db.createObjectStore('pages', { keyPath: 'id' });
@@ -103,6 +105,7 @@ function pathTo(folderId) {
   return path;
 }
 
+function shortStamp() { const d = new Date(); return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; }
 function renderHome() {
   const grid = $('#grid'); grid.innerHTML = '';
   const path = pathTo(currentFolder);
@@ -161,7 +164,7 @@ function itemMenu(it) {
       it.name = name; it.updated = Date.now(); await DB.put('items', it); renderHome();
     }],
     ['移動到…', () => moveMenu(it)],
-    ...(it.type === 'notebook' ? [['合併到其他筆記本…', () => mergeMenu(it)]] : []),
+    ...(it.type === 'notebook' ? [['合併到其他筆記本…', () => mergeMenu(it)], ['匯出 PDF', () => exportNotebookPdf(it.id)], ['備份這本筆記', () => backup([it.id])]] : []),
     ['刪除', () => showMenu(`確定要刪除「${it.name}」？`, [
       [it.type === 'folder' ? '刪除資料夾和裡面所有筆記' : '刪除這本筆記本', async () => {
         for (const x of [it, ...descendants(it.id)]) {
@@ -251,6 +254,9 @@ $('#sheet-new').addEventListener('click', async (e) => {
   closeDlg('#sheet-new');
   const act = b.dataset.act;
   if (act === 'soon') return toast(`「${b.dataset.name}」${b.querySelector('em').textContent}會加入`);
+  if (act === 'import') return notebookFromFiles(await pickFiles({ accept: 'application/pdf,image/*', multiple: true }), null);
+  if (act === 'images') return notebookFromFiles(await pickFiles({ accept: 'image/*', multiple: true }), '圖片 ' + shortStamp());
+  if (act === 'camera') return notebookFromFiles(await pickFiles({ accept: 'image/*', capture: true }), (b.dataset.name || '拍照') + ' ' + shortStamp());
   if (act === 'folder') {
     const name = await prompt2('新資料夾', '');
     if (!name) return;
@@ -314,21 +320,22 @@ async function createNotebook(name, cover, paper, tone = 'cream') {
 }
 
 // ================= 紙張與筆劃繪製 =================
-function drawPaper(ctx, paper, s, tone) {
-  ctx.fillStyle = TONES[tone] || '#fff'; ctx.fillRect(0, 0, PAGE_W * s, PAGE_H * s);
+const pageH = (pg) => pg.h || PAGE_H;
+function drawPaper(ctx, paper, s, tone, H = PAGE_H) {
+  ctx.fillStyle = TONES[tone] || '#fff'; ctx.fillRect(0, 0, PAGE_W * s, H * s);
   ctx.save(); ctx.scale(s, s);
   const gap = 40;
   if (paper === 'lined') {
     ctx.strokeStyle = '#c9d6ea'; ctx.lineWidth = 1.2;
-    for (let y = 140; y < PAGE_H - 40; y += gap) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(PAGE_W, y); ctx.stroke(); }
-    ctx.strokeStyle = '#f0b4b4'; ctx.beginPath(); ctx.moveTo(110, 0); ctx.lineTo(110, PAGE_H); ctx.stroke();
+    for (let y = 140; y < H - 40; y += gap) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(PAGE_W, y); ctx.stroke(); }
+    ctx.strokeStyle = '#f0b4b4'; ctx.beginPath(); ctx.moveTo(110, 0); ctx.lineTo(110, H); ctx.stroke();
   } else if (paper === 'grid') {
     ctx.strokeStyle = '#dde3ec'; ctx.lineWidth = 1;
-    for (let y = gap; y < PAGE_H; y += gap) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(PAGE_W, y); ctx.stroke(); }
-    for (let x = gap; x < PAGE_W; x += gap) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, PAGE_H); ctx.stroke(); }
+    for (let y = gap; y < H; y += gap) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(PAGE_W, y); ctx.stroke(); }
+    for (let x = gap; x < PAGE_W; x += gap) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
   } else if (paper === 'dots') {
     ctx.fillStyle = '#b8c0cc';
-    for (let y = gap; y < PAGE_H; y += gap) for (let x = gap; x < PAGE_W; x += gap) { ctx.beginPath(); ctx.arc(x, y, 2, 0, Math.PI * 2); ctx.fill(); }
+    for (let y = gap; y < H; y += gap) for (let x = gap; x < PAGE_W; x += gap) { ctx.beginPath(); ctx.arc(x, y, 2, 0, Math.PI * 2); ctx.fill(); }
   }
   ctx.restore();
 }
@@ -340,6 +347,7 @@ function drawStroke(ctx, st, s) {
   ctx.save(); ctx.scale(s, s);
   ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   if (st.t === 'text') { drawText(ctx, st); ctx.restore(); return; }
+  if (st.t === 'img') { const im = getImg(st.blob); if (im) ctx.drawImage(im, st.p[0], st.p[1], st.p[3] - st.p[0], st.p[4] - st.p[1]); ctx.restore(); return; }
   if (st.t === 'hl') {
     ctx.globalCompositeOperation = 'multiply';
     ctx.globalAlpha = 0.45; ctx.strokeStyle = st.c; ctx.lineWidth = st.w;
@@ -620,7 +628,7 @@ function computeScale() { ed.scale = ed.base * ed.zoom; ed.px = Math.min(ed.scal
 
 function addPageEl(pg, index) {
   const el = document.createElement('div'); el.className = 'page';
-  el.style.width = PAGE_W * ed.scale + 'px'; el.style.height = PAGE_H * ed.scale + 'px';
+  el.style.width = PAGE_W * ed.scale + 'px'; el.style.height = pageH(pg) * ed.scale + 'px';
   el.dataset.id = pg.id;
   const inner = $('#pages-inner');
   inner.insertBefore(el, inner.children[index] || null);
@@ -636,14 +644,15 @@ function onPageVisibility(entries) {
     const has = el.querySelector('canvas');
     if (en.isIntersecting && !has) {
       const cv = document.createElement('canvas');
-      sizeCanvas(cv); el.prepend(cv); attachDrawing(cv, pg); renderPage(pg);
+      sizeCanvas(cv, pg); el.prepend(cv); attachDrawing(cv, pg); renderPage(pg);
     } else if (!en.isIntersecting && has) {
       if (ed.sel && ed.sel.pg === pg) clearSel();
       has.width = has.height = 0; el.innerHTML = '';
     }
   }
 }
-function sizeCanvas(cv) { cv.width = Math.round(PAGE_W * ed.px); cv.height = Math.round(PAGE_H * ed.px); }
+function sizeCanvas(cv, pg) { cv.width = Math.round(PAGE_W * ed.px); cv.height = Math.round(pageH(pg) * ed.px); }
+function resizePageEls() { for (const pg of ed.pages) { const el = ed.pageEls.get(pg.id); if (el) { el.style.width = PAGE_W * ed.scale + 'px'; el.style.height = pageH(pg) * ed.scale + 'px'; } } }
 
 // 縮放：先用 CSS 改大小（流暢），停手後再以新解析度重畫
 function setZoom(z, cx, cy) {
@@ -653,7 +662,7 @@ function setZoom(z, cx, cy) {
   const ox = cx - r.left, oy = cy - r.top, k = z / ed.zoom;
   const sx = (wrap.scrollLeft + ox) * k - ox, sy = (wrap.scrollTop + oy) * k - oy;
   ed.zoom = z; computeScale();
-  for (const el of ed.pageEls.values()) { el.style.width = PAGE_W * ed.scale + 'px'; el.style.height = PAGE_H * ed.scale + 'px'; }
+  resizePageEls();
   wrap.scrollLeft = sx; wrap.scrollTop = sy;
   updateSelBox(); styleTextArea();
   clearTimeout(setZoom._t); setZoom._t = setTimeout(rerenderCanvases, 180);
@@ -661,14 +670,17 @@ function setZoom(z, cx, cy) {
 function rerenderCanvases() {
   for (const pg of ed.pages) {
     const el = ed.pageEls.get(pg.id), cv = el && el.querySelector('canvas');
-    if (cv && (cv.width !== Math.round(PAGE_W * ed.px))) { sizeCanvas(cv); renderPage(pg); }
+    if (cv && (cv.width !== Math.round(PAGE_W * ed.px))) { sizeCanvas(cv, pg); renderPage(pg); }
   }
 }
 
 function renderPage(pg, override) {
   const el = ed.pageEls.get(pg.id); const cv = el && el.querySelector('canvas'); if (!cv) return;
-  const ctx = cv.getContext('2d'); const s = cv.width / PAGE_W;
-  drawPaper(ctx, pg.paper, s, pg.tone);
+  drawPageContent(cv.getContext('2d'), pg, cv.width / PAGE_W, override);
+}
+function drawPageContent(ctx, pg, s, override) {
+  drawPaper(ctx, pg.paper, s, pg.tone, pageH(pg));
+  if (pg.bg) { const im = getImg(pg.bg); if (im) ctx.drawImage(im, 0, 0, PAGE_W * s, pageH(pg) * s); }
   for (const st of pg.strokes) if (!override || !override.hide.has(st)) drawStroke(ctx, st, s);
   if (override) for (const st of override.show) drawStroke(ctx, st, s);
 }
@@ -682,7 +694,7 @@ function attachDrawing(cv, pg) {
   let drag = null;                // 移動 / 縮放選取
   const toPage = (e) => {
     const r = cv.getBoundingClientRect();
-    return [(e.clientX - r.left) / r.width * PAGE_W, (e.clientY - r.top) / r.height * PAGE_H];
+    return [(e.clientX - r.left) / r.width * PAGE_W, (e.clientY - r.top) / r.height * pageH(pg)];
   };
   const pressureOf = (e) => (e.pointerType === 'pen' ? (e.pressure || 0.5) : 0.5);
   const allowed = (e) => e.pointerType === 'pen' || e.pointerType === 'mouse' || !settings.pencilOnly || settings.tool === 'text';
@@ -772,7 +784,7 @@ function eraseAt(pg, x, y) {
   let changed = false;
   const out = [];
   for (const st of pg.strokes) {
-    if (st.t === 'text' || (settings.hlOnly && st.t !== 'hl')) { out.push(st); continue; }
+    if (st.t === 'text' || st.t === 'img' || (settings.hlOnly && st.t !== 'hl')) { out.push(st); continue; }
     const hitR = r + st.w / 2, p = st.p;
     let hit = false;
     for (let k = 0; k < p.length; k += 3) {
@@ -830,7 +842,7 @@ function bboxOf(strokes) {
 function selectByLasso(pg, poly) {
   if (poly.length < 3) return;
   const picked = pg.strokes.filter(st => {
-    if (st.t === 'text') return inPoly((st.p[0] + st.p[3]) / 2, (st.p[1] + st.p[4]) / 2, poly);
+    if (st.t === 'text' || st.t === 'img') return inPoly((st.p[0] + st.p[3]) / 2, (st.p[1] + st.p[4]) / 2, poly);
     const n = st.p.length / 3; let inside = 0;
     for (let k = 0; k < st.p.length; k += 3) if (inPoly(st.p[k], st.p[k + 1], poly)) inside++;
     return inside / n >= 0.6;
@@ -963,7 +975,7 @@ function closeThumbs() { if ($('#thumbs').classList.contains('hidden')) return; 
 function refit() {
   if (!ed.nb) return;
   ed.base = Math.min($('#pages').clientWidth, 1100) / PAGE_W; computeScale();
-  for (const el of ed.pageEls.values()) { el.style.width = PAGE_W * ed.scale + 'px'; el.style.height = PAGE_H * ed.scale + 'px'; }
+  resizePageEls();
   updateSelBox(); rerenderCanvases();
 }
 function openThumbs() {
@@ -974,9 +986,9 @@ function openThumbs() {
   const cur = currentPageIndex();
   ed.pages.forEach((pg, i) => {
     const item = document.createElement('div'); item.className = 'thumb' + (i === cur ? ' on' : '');
-    const cv = document.createElement('canvas'); cv.width = 150; cv.height = Math.round(150 * PAGE_H / PAGE_W);
-    const ctx = cv.getContext('2d'), s = 150 / PAGE_W;
-    drawPaper(ctx, pg.paper, s, pg.tone); for (const st of pg.strokes) drawStroke(ctx, st, s);
+    const cv = document.createElement('canvas'); cv.width = 150; cv.height = Math.round(150 * pageH(pg) / PAGE_W);
+    const draw = () => drawPageContent(cv.getContext('2d'), pg, 150 / PAGE_W);
+    draw(); ensureImages(pg).then(draw);
     const cap = document.createElement('div'); cap.className = 'thumb-cap';
     cap.innerHTML = `<span>${i + 1}</span>`;
     const more = document.createElement('button'); more.textContent = '⋯';
@@ -1070,10 +1082,283 @@ window.addEventListener('resize', () => {
   }, 200);
 });
 
+// ================= 第 2 步：圖片、PDF、匯出、備份 =================
+// ---------- 圖片快取 ----------
+const imgCache = new Map();   // blobId -> HTMLImageElement（已載入）或 'loading'
+function getImg(id) {
+  const v = imgCache.get(id);
+  if (v && v !== 'loading') return v;
+  if (!v) {
+    imgCache.set(id, 'loading');
+    DB.get('blobs', id).then(rec => {
+      if (!rec) { imgCache.delete(id); return; }
+      const im = new Image();
+      im.onload = () => { imgCache.set(id, im); onImgLoaded(id); };
+      im.src = URL.createObjectURL(rec.blob);
+    });
+  }
+  return null;
+}
+function onImgLoaded(id) {
+  if (!ed.nb) return;
+  for (const pg of ed.pages) if (pg.bg === id || pg.strokes.some(s => s.t === 'img' && s.blob === id)) renderPage(pg);
+}
+async function ensureImages(pg) {
+  const ids = [pg.bg, ...pg.strokes.filter(s => s.t === 'img').map(s => s.blob)].filter(Boolean);
+  await Promise.all(ids.map(id => new Promise(res => {
+    if (getImg(id)) return res();
+    const t = setInterval(() => { const v = imgCache.get(id); if (!v || v !== 'loading') { clearInterval(t); res(); } }, 50);
+  })));
+}
+async function saveBlob(blob) { const id = uid(); await DB.put('blobs', { id, blob }); return id; }
+
+// 選檔案（iPad 會出現：照片圖庫、拍照、選擇檔案〔含 Google 雲端硬碟〕）
+function pickFiles({ accept, multiple = false, capture = false }) {
+  return new Promise(res => {
+    const inp = document.createElement('input'); inp.type = 'file'; inp.accept = accept; inp.multiple = multiple;
+    if (capture) inp.setAttribute('capture', 'environment');
+    inp.style.display = 'none'; document.body.append(inp);
+    inp.onchange = () => { res([...inp.files]); inp.remove(); };
+    inp.click();
+  });
+}
+
+// 把圖片縮到合理大小再存（避免 iPad 記憶體爆掉）
+async function normalizeImage(file, maxSide = 2200) {
+  const url = URL.createObjectURL(file);
+  const im = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+  const k = Math.min(1, maxSide / Math.max(im.naturalWidth, im.naturalHeight));
+  const cv = document.createElement('canvas'); cv.width = Math.round(im.naturalWidth * k); cv.height = Math.round(im.naturalHeight * k);
+  cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height);
+  URL.revokeObjectURL(url);
+  const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.88));
+  return { blob, w: cv.width, h: cv.height };
+}
+
+// ---------- PDF 匯入（pdf.js，已放在 lib/ 裡，離線可用） ----------
+let pdfjsLib = null;
+async function loadPdfJs() {
+  if (pdfjsLib) return pdfjsLib;
+  pdfjsLib = await import('./lib/pdf.min.mjs');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('lib/pdf.worker.min.mjs', location.href).href;
+  return pdfjsLib;
+}
+// 回傳每一頁的 { bg, h }
+async function pdfToPages(file, onProgress) {
+  const lib = await loadPdfJs();
+  const doc = await lib.getDocument({
+    data: new Uint8Array(await file.arrayBuffer()),
+    cMapUrl: new URL('lib/cmaps/', location.href).href, cMapPacked: true,
+    standardFontDataUrl: new URL('lib/standard_fonts/', location.href).href,
+  }).promise;
+  const out = [];
+  for (let i = 1; i <= doc.numPages; i++) {
+    onProgress && onProgress(i, doc.numPages);
+    const page = await doc.getPage(i);
+    const vp0 = page.getViewport({ scale: 1 });
+    const scale = Math.min(2000 / vp0.width, 2800 / vp0.height);
+    const vp = page.getViewport({ scale });
+    const cv = document.createElement('canvas'); cv.width = Math.round(vp.width); cv.height = Math.round(vp.height);
+    const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.85));
+    cv.width = cv.height = 0; page.cleanup();
+    out.push({ bg: await saveBlob(blob), h: Math.round(PAGE_W * vp0.height / vp0.width) });
+  }
+  doc.destroy();
+  return out;
+}
+async function imagesToPages(files) {
+  const out = [];
+  for (const f of files) {
+    const { blob, w, h } = await normalizeImage(f);
+    out.push({ bg: await saveBlob(blob), h: Math.round(PAGE_W * h / w) });
+  }
+  return out;
+}
+// 把檔案（PDF 或圖片）轉成頁面
+async function filesToPages(files) {
+  const pages = [];
+  for (const f of files) {
+    if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
+      pages.push(...await pdfToPages(f, (i, n) => toast(`正在匯入「${f.name}」第 ${i} / ${n} 頁…`)));
+    } else if (f.type.startsWith('image/') || /\.(jpe?g|png|heic|gif|webp)$/i.test(f.name)) {
+      toast('正在匯入圖片…'); pages.push(...await imagesToPages([f]));
+    } else toast(`「${f.name}」不是 PDF 或圖片，已略過`);
+  }
+  return pages;
+}
+// 從檔案建立新筆記本
+async function notebookFromFiles(files, name) {
+  if (!files.length) return;
+  name = name || files[0].name.replace(/\.[^.]+$/, '');
+  try {
+    const bgPages = await filesToPages(files);
+    if (!bgPages.length) return;
+    const now = Date.now();
+    const nb = { id: uid(), type: 'notebook', name, parentId: currentFolder, cover: COVERS[5], paper: 'blank', tone: 'white', pageIds: [], created: now, updated: now };
+    for (const bp of bgPages) {
+      const pg = { id: uid(), notebookId: nb.id, paper: 'blank', tone: 'white', strokes: [], bg: bp.bg, h: bp.h };
+      await DB.put('pages', pg); nb.pageIds.push(pg.id);
+    }
+    await DB.put('items', nb); await loadItems();
+    toast(`已匯入 ${bgPages.length} 頁`);
+    openNotebook(nb.id);
+  } catch (err) { console.error(err); toast('匯入失敗：' + (err.message || err)); }
+}
+// 在目前筆記本後面加入 PDF／圖片頁面
+async function appendFilesToNotebook(files) {
+  if (!files.length) return;
+  try {
+    const bgPages = await filesToPages(files);
+    const at = currentPageIndex() + 1;
+    for (let i = 0; i < bgPages.length; i++) {
+      const bp = bgPages[i];
+      const pg = { id: uid(), notebookId: ed.nb.id, paper: 'blank', tone: 'white', strokes: [], bg: bp.bg, h: bp.h };
+      ed.pages.splice(at + i, 0, pg); await DB.put('pages', pg);
+    }
+    await savePageOrder(); layoutPages(); scrollToPage(at);
+    toast(`已加入 ${bgPages.length} 頁`);
+  } catch (err) { console.error(err); toast('匯入失敗：' + (err.message || err)); }
+}
+
+// ---------- 在頁面上插入圖片（可用套索移動、縮放） ----------
+async function insertImageOnPage(files) {
+  if (!files.length) return;
+  const pg = ed.pages[currentPageIndex()]; if (!pg) return;
+  const before = pg.strokes.slice();
+  let y = 120;
+  for (const f of files) {
+    const { blob, w, h } = await normalizeImage(f, 1800);
+    const id = await saveBlob(blob);
+    const bw = Math.min(600, PAGE_W - 200), bh = bw * h / w;
+    const x = (PAGE_W - bw) / 2;
+    pg.strokes.push({ t: 'img', w: 0, blob: id, p: [x, y, 0, x + bw, y + bh, 0] });
+    y += Math.min(bh + 30, 400);
+  }
+  commit(pg, before);
+  settings.tool = 'lasso'; saveSettings(); buildToolbar();
+  toast('已插入圖片。用套索圈起來可以移動和縮放');
+}
+$('#btn-image').onclick = () => showMenu('插入圖片', [
+  ['從照片或檔案選擇', async () => insertImageOnPage(await pickFiles({ accept: 'image/*', multiple: true }))],
+  ['拍照', async () => insertImageOnPage(await pickFiles({ accept: 'image/*', capture: true }))],
+  ['加入 PDF 或圖片當新頁面', async () => appendFilesToNotebook(await pickFiles({ accept: 'application/pdf,image/*', multiple: true }))],
+]);
+
+// ---------- 匯出 PDF（自己產生 PDF，不需要外部套件） ----------
+function buildPdf(pages) {   // pages: [{ jpeg: Uint8Array, wPx, hPx, wPt, hPt }]
+  const enc = new TextEncoder(), chunks = [], offsets = [];
+  let len = 0;
+  const push = (x) => { const b = typeof x === 'string' ? enc.encode(x) : x; chunks.push(b); len += b.length; };
+  const obj = (n, body) => { offsets[n] = len; push(`${n} 0 obj\n`); body(); push('\nendobj\n'); };
+  push('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+  const n = pages.length, kids = pages.map((_, i) => `${3 + i * 3} 0 R`).join(' ');
+  obj(1, () => push('<< /Type /Catalog /Pages 2 0 R >>'));
+  obj(2, () => push(`<< /Type /Pages /Count ${n} /Kids [${kids}] >>`));
+  pages.forEach((p, i) => {
+    const po = 3 + i * 3, co = po + 1, io = po + 2;
+    const content = `q ${p.wPt.toFixed(2)} 0 0 ${p.hPt.toFixed(2)} 0 0 cm /Im0 Do Q`;
+    obj(po, () => push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${p.wPt.toFixed(2)} ${p.hPt.toFixed(2)}] /Resources << /XObject << /Im0 ${io} 0 R >> >> /Contents ${co} 0 R >>`));
+    obj(co, () => { push(`<< /Length ${content.length} >>\nstream\n`); push(content); push('\nendstream'); });
+    obj(io, () => {
+      push(`<< /Type /XObject /Subtype /Image /Width ${p.wPx} /Height ${p.hPx} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.length} >>\nstream\n`);
+      push(p.jpeg); push('\nendstream');
+    });
+  });
+  const xref = len, total = 3 + n * 3;
+  push(`xref\n0 ${total}\n0000000000 65535 f \n`);
+  for (let i = 1; i < total; i++) push(String(offsets[i]).padStart(10, '0') + ' 00000 n \n');
+  push(`trailer\n<< /Size ${total} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+  return new Blob(chunks, { type: 'application/pdf' });
+}
+async function renderPageToJpeg(pg, widthPx = 1600) {
+  await ensureImages(pg);
+  const h = pageH(pg), s = widthPx / PAGE_W;
+  const cv = document.createElement('canvas'); cv.width = widthPx; cv.height = Math.round(h * s);
+  drawPageContent(cv.getContext('2d'), pg, s);
+  const blob = await new Promise(r => cv.toBlob(r, 'image/jpeg', 0.9));
+  const out = { jpeg: new Uint8Array(await blob.arrayBuffer()), wPx: cv.width, hPx: cv.height, wPt: 595.28, hPt: 595.28 * h / PAGE_W };
+  cv.width = cv.height = 0;
+  return out;
+}
+async function exportNotebookPdf(nbId) {
+  if (ed.nb && ed.nb.id === nbId) await flushSaves();
+  const nb = await DB.get('items', nbId);
+  const pages = (await Promise.all(nb.pageIds.map(id => DB.get('pages', id)))).filter(Boolean);
+  const out = [];
+  for (let i = 0; i < pages.length; i++) { toast(`正在產生 PDF ${i + 1} / ${pages.length}…`); out.push(await renderPageToJpeg(pages[i])); }
+  const file = new File([buildPdf(out)], `${nb.name}.pdf`, { type: 'application/pdf' });
+  offerFile(file, `「${nb.name}」的 PDF 已準備好`);
+}
+// iPad 需要你再點一次才能打開分享選單（Safari 的安全限制）
+function offerFile(file, title) {
+  const canShare = navigator.canShare && navigator.canShare({ files: [file] });
+  showMenu(title, [
+    ...(canShare ? [['分享／儲存到「檔案」或 Google 雲端硬碟', () => navigator.share({ files: [file], title: file.name }).catch(() => {})]] : []),
+    ['下載檔案', () => { const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }],
+  ]);
+}
+$('#btn-share').onclick = () => showMenu('分享', [
+  ['匯出這本筆記成 PDF', () => exportNotebookPdf(ed.nb.id)],
+  ['備份這本筆記', () => backup([ed.nb.id])],
+]);
+
+// ---------- 備份與還原 ----------
+const blobToB64 = (b) => new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
+async function backup(onlyIds) {
+  await flushSaves();
+  toast('正在準備備份檔…');
+  const all = await DB.all('items');
+  let chosen = all;
+  if (onlyIds) {
+    const set = new Set(onlyIds);
+    chosen = all.filter(i => set.has(i.id)).map(i => ({ ...i, parentId: null }));
+  }
+  const pages = [];
+  for (const it of chosen.filter(i => i.type === 'notebook')) for (const id of it.pageIds) { const p = await DB.get('pages', id); if (p) pages.push(p); }
+  const blobIds = new Set();
+  for (const p of pages) { if (p.bg) blobIds.add(p.bg); for (const s of p.strokes) if (s.t === 'img') blobIds.add(s.blob); }
+  const blobs = [];
+  for (const id of blobIds) { const b = await DB.get('blobs', id); if (b) blobs.push({ id, data: await blobToB64(b.blob) }); }
+  const data = { app: 'sean-notes', version: 1, created: Date.now(), items: chosen, pages, blobs };
+  const d = new Date(), stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const name = onlyIds ? `${chosen[0].name}-備份-${stamp}.json` : `Sean的筆記-全部備份-${stamp}.json`;
+  offerFile(new File([JSON.stringify(data)], name, { type: 'application/json' }), '備份檔已準備好，建議存到 Google 雲端硬碟');
+  localStorage.setItem('lastBackup', String(Date.now()));
+}
+async function restore() {
+  const [f] = await pickFiles({ accept: 'application/json,.json' });
+  if (!f) return;
+  try {
+    const data = JSON.parse(await f.text());
+    if (data.app !== 'sean-notes') throw new Error('這不是 Sean的筆記 的備份檔');
+    toast('正在還原…');
+    for (const b of data.blobs || []) { const blob = await (await fetch(b.data)).blob(); await DB.put('blobs', { id: b.id, blob }); }
+    for (const p of data.pages || []) await DB.put('pages', p);
+    const existing = new Set((await DB.all('items')).map(i => i.id));
+    for (const it of data.items || []) {
+      if (it.parentId && !data.items.some(x => x.id === it.parentId) && !existing.has(it.parentId)) it.parentId = null;
+      await DB.put('items', it);
+    }
+    await loadItems(); renderHome();
+    toast(`已還原 ${data.items.filter(i => i.type === 'notebook').length} 本筆記`);
+  } catch (err) { toast('還原失敗：' + (err.message || err)); }
+}
+$('#btn-settings').onclick = () => {
+  const last = +localStorage.getItem('lastBackup');
+  showMenu('設定與備份' + (last ? `（上次備份：${fmtDate(last)}）` : '（還沒備份過）'), [
+    ['備份全部筆記（存到 Google 雲端硬碟）', () => backup()],
+    ['從備份檔還原', () => restore()],
+  ]);
+};
+
 // ================= 啟動 =================
 (async function start() {
   await DB.open();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   await loadItems(); renderHome();
+  const last = +localStorage.getItem('lastBackup');
+  if (items.some(i => i.type === 'notebook') && (!last || Date.now() - last > 7 * 864e5)) setTimeout(() => toast('提醒：超過 7 天沒備份了，右上角 ⚙︎ 可以備份到 Google 雲端硬碟'), 800);
   if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 })();

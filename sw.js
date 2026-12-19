@@ -1,5 +1,5 @@
 // 離線快取：先用快取打開，同時在背景下載新版本
-const CACHE = 'study-notes-v4';
+const CACHE = 'study-notes-v5';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
