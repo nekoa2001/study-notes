@@ -165,7 +165,7 @@ input { font: inherit; -webkit-user-select: text; user-select: text; }
 .undo-box { top: 12px; left: 12px; display: flex; padding: 4px 6px; }
 .undo-box button { width: 46px; height: 44px; }
 .undo-box button:disabled { opacity: .35; }
-.palette { left: 12px; top: 50%; transform: translateY(-50%); width: 62px; padding: 8px 0; display: flex; flex-direction: column; align-items: center; gap: 4px; max-height: calc(100% - 90px); overflow-y: auto; }
+.palette { left: 12px; top: 76px; width: 62px; padding: 8px 0; display: flex; flex-direction: column; align-items: center; gap: 4px; max-height: calc(100% - 90px); overflow-y: auto; }
 .palette > div { display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .pal-sep { width: 36px; height: 1px; background: rgba(255,255,255,.2); margin: 6px 0; }
 .palette .pk, .palette .wd { width: 48px; height: 46px; border-radius: 12px; }
@@ -204,3 +204,15 @@ input { font: inherit; -webkit-user-select: text; user-select: text; }
 .thumb-cap button { width: 30px; height: 26px; border-radius: 8px; font-size: 16px; }
 .thumb-cap button:active { background: #e0e0e6; }
 .thumbs:not(.hidden) ~ .undo-box, .thumbs:not(.hidden) ~ .palette { left: 212px; }
+
+.palette .wd b { display: block; border-radius: 50%; background: #fff; }
+.palette .txt { color: #fff; font-size: 18px; }
+.palette .tsize { font-size: 17px; font-weight: 600; }
+.palette .tfont { font-size: 20px; text-decoration: underline; }
+.palette .tb-b { font-weight: 800; font-size: 20px; }
+.palette .tb-i { font-style: italic; font-family: Georgia, serif; font-size: 21px; }
+.text-edit {
+  position: absolute; z-index: 3; border: 2px dashed #4f46e5; border-radius: 4px; resize: none; overflow: hidden;
+  margin: 0; outline: none; white-space: pre-wrap; word-break: break-all; box-sizing: border-box; min-height: 1.5em;
+  -webkit-user-select: text; user-select: text;
+}
