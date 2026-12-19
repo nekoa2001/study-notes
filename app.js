@@ -146,6 +146,12 @@ function renderHome() {
     const more = document.createElement('button'); more.className = 'more'; more.textContent = '⋯';
     more.onclick = (e) => { e.stopPropagation(); itemMenu(it); };
     el.append(more);
+    // 長按封面也能打開選單（重新命名、移動、刪除…）
+    const cover = el.firstChild; let lp = null, fired = false;
+    cover.addEventListener('pointerdown', () => { fired = false; lp = setTimeout(() => { fired = true; itemMenu(it); }, 550); });
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => cover.addEventListener(t, () => clearTimeout(lp)));
+    cover.addEventListener('click', (e) => { if (fired) { e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+    cover.addEventListener('contextmenu', (e) => e.preventDefault());
     grid.append(el);
   }
 }
@@ -1347,11 +1353,29 @@ async function restore() {
 }
 $('#btn-settings').onclick = () => {
   const last = +localStorage.getItem('lastBackup');
-  showMenu('設定與備份' + (last ? `（上次備份：${fmtDate(last)}）` : '（還沒備份過）'), [
+  showMenu(`設定與備份（版本 ${APP_VERSION}）` + (last ? `，上次備份：${fmtDate(last)}` : '，還沒備份過'), [
     ['備份全部筆記（存到 Google 雲端硬碟）', () => backup()],
     ['從備份檔還原', () => restore()],
+    ['檢查更新並重新載入', async () => { const r = await navigator.serviceWorker?.getRegistration(); if (r) await r.update().catch(() => {}); await flushSaves(); location.reload(); }],
   ]);
 };
+
+// ---------- 版本更新 ----------
+const APP_VERSION = '1.7（2026/12/19）';
+function setupUpdates() {
+  if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
+  let reloading = false;
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return;
+    reloading = true; flushSaves().finally(() => location.reload());
+  });
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(reg => {
+    const check = () => reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });
+    setInterval(check, 30 * 60 * 1000);
+  }).catch(() => {});
+}
 
 // ================= 啟動 =================
 (async function start() {
@@ -1360,5 +1384,5 @@ $('#btn-settings').onclick = () => {
   await loadItems(); renderHome();
   const last = +localStorage.getItem('lastBackup');
   if (items.some(i => i.type === 'notebook') && (!last || Date.now() - last > 7 * 864e5)) setTimeout(() => toast('提醒：超過 7 天沒備份了，右上角 ⚙︎ 可以備份到 Google 雲端硬碟'), 800);
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  setupUpdates();
 })();
