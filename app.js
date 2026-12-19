@@ -136,6 +136,12 @@ function renderHome() {
       const n = items.filter(i => i.parentId === it.id).length;
       el.innerHTML = `<button class="folder-cover">📁</button><div class="name"></div><div class="meta">${n} 個項目</div>`;
       el.firstChild.onclick = () => { currentFolder = it.id; renderHome(); };
+    } else if (MOD_META[it.type]) {
+      const meta = it.type === 'ledger' ? `${(it.entries || []).length} 筆` : it.type === 'deck' ? `${(it.cards || []).length} 張卡片` : fmtDate(it.updated);
+      el.innerHTML = `<button class="cover mod-cover" style="background:${it.cover}"><span class="mod-icon">${MOD_META[it.type].icon}</span><span class="label-on-cover"></span></button>
+        <div class="name"></div><div class="meta">${MOD_META[it.type].label} · ${meta}</div>`;
+      el.querySelector('.label-on-cover').textContent = it.name;
+      el.firstChild.onclick = () => openModule(it.id);
     } else {
       el.innerHTML = `<button class="cover" style="background:${it.cover}"><span class="label-on-cover"></span></button>
         <div class="name"></div><div class="meta">${fmtDate(it.updated)} · ${it.pageIds.length} 頁</div>`;
@@ -259,10 +265,25 @@ $('#sheet-new').addEventListener('click', async (e) => {
   const b = e.target.closest('button[data-act]'); if (!b) return;
   closeDlg('#sheet-new');
   const act = b.dataset.act;
-  if (act === 'soon') return toast(`「${b.dataset.name}」${b.querySelector('em').textContent}會加入`);
+  if (act === 'quickrec') {
+    const nb = await createNotebook('錄音筆記 ' + shortStamp(), '#ef6f6c', 'lined', 'cream');
+    await openNotebook(nb.id); return startRecording();
+  }
   if (act === 'import') return notebookFromFiles(await pickFiles({ accept: 'application/pdf,image/*', multiple: true }), null);
   if (act === 'images') return notebookFromFiles(await pickFiles({ accept: 'image/*', multiple: true }), '圖片 ' + shortStamp());
   if (act === 'camera') return notebookFromFiles(await pickFiles({ accept: 'image/*', capture: true }), (b.dataset.name || '拍照') + ' ' + shortStamp());
+  if (['ledger', 'doc', 'deck'].includes(act)) {
+    const def = { ledger: '我的記帳本', doc: '未命名文件', deck: '新的卡組' }[act];
+    const name = await prompt2(`新${MOD_META[act].label}`, def); if (!name) return;
+    const it = await createItem(act, name, act === 'ledger' ? { entries: [] } : act === 'deck' ? { cards: [] } : { html: '' });
+    return openModule(it.id);
+  }
+  if (act === 'whiteboard') {
+    const nb = await createNotebook('白板 ' + shortStamp(), '#3d405b', 'dots', 'white');
+    nb.whiteboard = true; await DB.put('items', nb);
+    const pg = await DB.get('pages', nb.pageIds[0]); pg.h = 2400; await DB.put('pages', pg);
+    return openNotebook(nb.id);
+  }
   if (act === 'folder') {
     const name = await prompt2('新資料夾', '');
     if (!name) return;
@@ -1120,12 +1141,14 @@ async function ensureImages(pg) {
 async function saveBlob(blob) { const id = uid(); await DB.put('blobs', { id, blob }); return id; }
 
 // 選檔案（iPad 會出現：照片圖庫、拍照、選擇檔案〔含 Google 雲端硬碟〕）
+// iPad Safari：檔案選擇框要用一直存在、沒有 display:none 的 input，並在點擊當下直接觸發
 function pickFiles({ accept, multiple = false, capture = false }) {
   return new Promise(res => {
-    const inp = document.createElement('input'); inp.type = 'file'; inp.accept = accept; inp.multiple = multiple;
-    if (capture) inp.setAttribute('capture', 'environment');
-    inp.style.display = 'none'; document.body.append(inp);
-    inp.onchange = () => { res([...inp.files]); inp.remove(); };
+    let inp = document.getElementById('file-picker');
+    if (!inp) { inp = document.createElement('input'); inp.type = 'file'; inp.id = 'file-picker'; inp.className = 'hidden-input'; document.body.append(inp); }
+    inp.accept = accept; inp.multiple = multiple; inp.value = '';
+    if (capture) inp.setAttribute('capture', 'environment'); else inp.removeAttribute('capture');
+    inp.onchange = () => { const f = [...inp.files]; inp.onchange = null; res(f); };
     inp.click();
   });
 }
@@ -1476,8 +1499,257 @@ async function playRecording(r) {
 }
 $('#player-close').onclick = () => { const a = $('#rec-audio'); a.pause(); $('#player').classList.add('hidden'); };
 
+// ================= 第 3 步：記帳本、文本文檔、學習卡組、白板 =================
+const MOD_META = {
+  ledger: { icon: '💰', label: '記帳本', cover: '#5fb49c' },
+  doc: { icon: '📄', label: '文本文檔', cover: '#8e7dbe' },
+  deck: { icon: '🗂️', label: '學習卡組', cover: '#f4a259' },
+};
+let mod = null;   // 目前打開的項目
+async function createItem(type, name, extra) {
+  const now = Date.now();
+  const it = { id: uid(), type, name, parentId: currentFolder, cover: MOD_META[type].cover, created: now, updated: now, ...extra };
+  await DB.put('items', it); await loadItems();
+  return it;
+}
+let modSaveT = 0;
+function saveMod() {
+  clearTimeout(modSaveT);
+  modSaveT = setTimeout(() => { if (mod) { mod.updated = Date.now(); DB.put('items', mod); } }, 300);
+}
+async function openModule(id) {
+  mod = await DB.get('items', id); if (!mod) return;
+  $('#mod-title').textContent = mod.name;
+  $('#home').classList.add('hidden'); $('#module').classList.remove('hidden');
+  $('#mod-actions').innerHTML = ''; $('#mod-body').innerHTML = ''; $('#mod-body').className = 'mod-body ' + mod.type;
+  ({ ledger: renderLedger, doc: renderDoc, deck: renderDeck })[mod.type]();
+}
+$('#mod-back').onclick = async () => {
+  clearTimeout(modSaveT); if (mod) { if (mod.type === 'doc') mod.html = $('#doc-edit').innerHTML; mod.updated = Date.now(); await DB.put('items', mod); }
+  mod = null; $('#module').classList.add('hidden'); $('#home').classList.remove('hidden');
+  await loadItems(); renderHome();
+};
+function modAction(label, fn) { const b = document.createElement('button'); b.className = 'chip'; b.textContent = label; b.onclick = fn; $('#mod-actions').append(b); return b; }
+// 通用表單對話框
+function formDialog(title, bodyEl, okLabel, onOk, extraBtn) {
+  const bd = document.createElement('div'); bd.className = 'sheet-backdrop';
+  const dlg = document.createElement('div'); dlg.className = 'dialog form'; bd.append(dlg);
+  dlg.innerHTML = `<h2></h2>`; dlg.querySelector('h2').textContent = title; dlg.append(bodyEl);
+  const act = document.createElement('div'); act.className = 'actions';
+  if (extraBtn) { const x = document.createElement('button'); x.className = 'ghost danger-text'; x.textContent = extraBtn[0]; x.onclick = () => { bd.remove(); extraBtn[1](); }; act.append(x); const sp = document.createElement('div'); sp.className = 'spacer'; act.append(sp); }
+  const c = document.createElement('button'); c.className = 'ghost'; c.textContent = '取消'; c.onclick = () => bd.remove();
+  const ok = document.createElement('button'); ok.className = 'primary-btn'; ok.textContent = okLabel;
+  ok.onclick = async () => { if ((await onOk()) !== false) bd.remove(); };
+  act.append(c, ok); dlg.append(act); document.body.append(bd);
+  bd.addEventListener('click', (e) => { if (e.target === bd) bd.remove(); });
+  return bd;
+}
+
+// ---------- 記帳本 ----------
+const EXP_CATS = [['餐飲', '#ef6f6c'], ['交通', '#5b6cf0'], ['書籍文具', '#f4a259'], ['娛樂', '#8e7dbe'], ['日用品', '#5fb49c'], ['衣服', '#e88ad4'], ['房租水電', '#3d405b'], ['其他', '#9aa0a6']];
+const INC_CATS = [['零用錢', '#5fb49c'], ['打工', '#5b6cf0'], ['獎學金', '#f4a259'], ['其他', '#9aa0a6']];
+const catColor = (type, name) => ((type === 'in' ? INC_CATS : EXP_CATS).find(c => c[0] === name) || ['', '#9aa0a6'])[1];
+const money = (n) => '$' + Math.round(n).toLocaleString('zh-TW');
+const ymd = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+let ledgerMonth = null;
+function renderLedger() {
+  mod.entries = mod.entries || [];
+  if (!ledgerMonth) { const d = new Date(); ledgerMonth = [d.getFullYear(), d.getMonth()]; }
+  $('#mod-actions').innerHTML = '';
+  modAction('＋ 記一筆', () => entryDialog());
+  modAction('匯出 CSV', exportLedgerCsv);
+  const [y, m] = ledgerMonth;
+  const key = `${y}-${String(m + 1).padStart(2, '0')}`;
+  const list = mod.entries.filter(e => e.date.startsWith(key)).sort((a, b) => b.date.localeCompare(a.date) || b.created - a.created);
+  const out = list.filter(e => e.type === 'out').reduce((s, e) => s + e.amount, 0);
+  const inc = list.filter(e => e.type === 'in').reduce((s, e) => s + e.amount, 0);
+  const body = $('#mod-body'); body.innerHTML = '';
+  const head = document.createElement('div'); head.className = 'ledger-head';
+  head.innerHTML = `<button class="icon-btn" data-m="-1">‹</button><h2>${y} 年 ${m + 1} 月</h2><button class="icon-btn" data-m="1">›</button>`;
+  head.querySelectorAll('button').forEach(b => b.onclick = () => { const d = new Date(y, m + +b.dataset.m, 1); ledgerMonth = [d.getFullYear(), d.getMonth()]; renderLedger(); });
+  body.append(head);
+  const sum = document.createElement('div'); sum.className = 'ledger-sum';
+  sum.innerHTML = `<div><span>支出</span><b class="neg">${money(out)}</b></div><div><span>收入</span><b class="pos">${money(inc)}</b></div><div><span>結餘</span><b>${money(inc - out)}</b></div>`;
+  body.append(sum);
+  // 圓餅圖（支出分類）
+  const byCat = {};
+  list.filter(e => e.type === 'out').forEach(e => byCat[e.cat] = (byCat[e.cat] || 0) + e.amount);
+  const cats = Object.entries(byCat).sort((a, b) => b[1] - a[1]);
+  if (cats.length) {
+    const wrap = document.createElement('div'); wrap.className = 'ledger-chart';
+    const cv = document.createElement('canvas'); cv.width = 440; cv.height = 440; cv.style.width = cv.style.height = '220px';
+    const ctx = cv.getContext('2d'); let a0 = -Math.PI / 2;
+    cats.forEach(([c, v]) => {
+      const a1 = a0 + v / out * Math.PI * 2;
+      ctx.beginPath(); ctx.moveTo(220, 220); ctx.arc(220, 220, 200, a0, a1); ctx.closePath(); ctx.fillStyle = catColor('out', c); ctx.fill();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 4; ctx.stroke(); a0 = a1;
+    });
+    ctx.beginPath(); ctx.arc(220, 220, 110, 0, Math.PI * 2); ctx.fillStyle = '#fff'; ctx.fill();
+    ctx.fillStyle = '#1c1c1e'; ctx.font = '600 34px -apple-system, "PingFang TC", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(money(out), 220, 205); ctx.font = '26px -apple-system, "PingFang TC", sans-serif'; ctx.fillStyle = '#8e8e93'; ctx.fillText('本月支出', 220, 250);
+    const legend = document.createElement('div'); legend.className = 'legend';
+    cats.forEach(([c, v]) => { const r = document.createElement('div'); r.innerHTML = `<i style="background:${catColor('out', c)}"></i><span>${c}</span><b>${money(v)}</b><em>${Math.round(v / out * 100)}%</em>`; legend.append(r); });
+    wrap.append(cv, legend); body.append(wrap);
+  }
+  // 明細
+  const ul = document.createElement('div'); ul.className = 'ledger-list';
+  if (!list.length) ul.innerHTML = '<p class="muted">這個月還沒有紀錄，按右上角「＋ 記一筆」開始記帳。</p>';
+  let lastDate = '';
+  for (const e of list) {
+    if (e.date !== lastDate) { lastDate = e.date; const h = document.createElement('div'); h.className = 'ledger-date'; h.textContent = e.date.slice(5).replace('-', '/'); ul.append(h); }
+    const r = document.createElement('button'); r.className = 'ledger-row';
+    r.innerHTML = `<i style="background:${catColor(e.type, e.cat)}"></i><span class="c"></span><span class="n"></span><b class="${e.type === 'in' ? 'pos' : 'neg'}">${e.type === 'in' ? '+' : '-'}${money(e.amount)}</b>`;
+    r.querySelector('.c').textContent = e.cat; r.querySelector('.n').textContent = e.note || '';
+    r.onclick = () => entryDialog(e);
+    ul.append(r);
+  }
+  body.append(ul);
+}
+function entryDialog(e) {
+  const st = e ? { ...e } : { type: 'out', amount: '', cat: '餐飲', date: ymd(new Date()), note: '' };
+  const f = document.createElement('div'); f.className = 'entry-form';
+  const draw = () => {
+    const cats = st.type === 'in' ? INC_CATS : EXP_CATS;
+    if (!cats.some(c => c[0] === st.cat)) st.cat = cats[0][0];
+    f.innerHTML = `<div class="seg"><button data-t="out" class="${st.type === 'out' ? 'on' : ''}">支出</button><button data-t="in" class="${st.type === 'in' ? 'on' : ''}">收入</button></div>
+      <label>金額<input id="en-amount" type="number" inputmode="decimal" min="0" placeholder="0"></label>
+      <div class="label">分類</div><div class="cat-chips">${cats.map(([c, col]) => `<button data-c="${c}" class="${c === st.cat ? 'on' : ''}" style="--c:${col}">${c}</button>`).join('')}</div>
+      <label>日期<input id="en-date" type="date"></label>
+      <label>備註<input id="en-note" type="text" placeholder="例如：午餐便當"></label>`;
+    f.querySelector('#en-amount').value = st.amount; f.querySelector('#en-date').value = st.date; f.querySelector('#en-note').value = st.note;
+    const keep = () => { st.amount = f.querySelector('#en-amount').value; st.date = f.querySelector('#en-date').value; st.note = f.querySelector('#en-note').value; };
+    f.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { keep(); st.type = b.dataset.t; draw(); });
+    f.querySelectorAll('[data-c]').forEach(b => b.onclick = () => { keep(); st.cat = b.dataset.c; draw(); });
+  };
+  draw();
+  formDialog(e ? '編輯紀錄' : '記一筆', f, '儲存', () => {
+    const amount = parseFloat(f.querySelector('#en-amount').value);
+    if (!(amount > 0)) { toast('請輸入金額'); return false; }
+    const rec = { id: e ? e.id : uid(), created: e ? e.created : Date.now(), type: st.type, cat: st.cat, amount, date: f.querySelector('#en-date').value || ymd(new Date()), note: f.querySelector('#en-note').value.trim() };
+    mod.entries = e ? mod.entries.map(x => x.id === e.id ? rec : x) : [...mod.entries, rec];
+    ledgerMonth = [+rec.date.slice(0, 4), +rec.date.slice(5, 7) - 1];
+    saveMod(); renderLedger();
+  }, e ? ['刪除', () => { mod.entries = mod.entries.filter(x => x.id !== e.id); saveMod(); renderLedger(); toast('已刪除'); }] : null);
+  setTimeout(() => f.querySelector('#en-amount').focus(), 50);
+}
+function exportLedgerCsv() {
+  const rows = [['日期', '收支', '分類', '金額', '備註'], ...mod.entries.slice().sort((a, b) => a.date.localeCompare(b.date)).map(e => [e.date, e.type === 'in' ? '收入' : '支出', e.cat, e.amount, e.note])];
+  const csv = '\ufeff' + rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+  offerFile(new File([csv], `${mod.name}.csv`, { type: 'text/csv' }), 'CSV 已準備好（可用 Excel 或 Google 試算表打開）');
+}
+
+// ---------- 文本文檔 ----------
+function renderDoc() {
+  const bar = $('#mod-actions');
+  const cmds = [['標題', () => document.execCommand('formatBlock', false, 'h2')], ['內文', () => document.execCommand('formatBlock', false, 'p')],
+    ['B', () => document.execCommand('bold')], ['I', () => document.execCommand('italic')], ['U', () => document.execCommand('underline')],
+    ['• 清單', () => document.execCommand('insertUnorderedList')], ['1. 清單', () => document.execCommand('insertOrderedList')],
+    ['螢光', () => document.execCommand('hiliteColor', false, '#fff176')], ['紅字', () => document.execCommand('foreColor', false, '#d12f2f')],
+    ['匯出 PDF', () => exportDocPdf()]];
+  for (const [l, fn] of cmds) { const b = modAction(l, fn); b.addEventListener('mousedown', e => e.preventDefault()); b.addEventListener('touchstart', e => { e.preventDefault(); fn(); saveDoc(); }, { passive: false }); }
+  const ed2 = document.createElement('div'); ed2.id = 'doc-edit'; ed2.className = 'doc-edit'; ed2.contentEditable = 'true';
+  ed2.innerHTML = mod.html || '<h2>標題</h2><p>在這裡開始打字。可以用 iPad 鍵盤上的麥克風直接說話輸入。</p>';
+  ed2.addEventListener('input', saveDoc);
+  $('#mod-body').append(ed2);
+}
+function saveDoc() { if (mod && $('#doc-edit')) { mod.html = $('#doc-edit').innerHTML; saveMod(); } }
+async function exportDocPdf() {
+  saveDoc();
+  // 用畫布把文件排成 A4 頁面
+  const W = 1240, H = Math.round(W * 1.414), M = 110, pages = [];
+  let cv, ctx, y;
+  const newPage = () => { cv = document.createElement('canvas'); cv.width = W; cv.height = H; ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H); ctx.textBaseline = 'top'; y = M; pages.push(cv); };
+  newPage();
+  const blocks = [...$('#doc-edit').childNodes];
+  for (const node of blocks) {
+    const tag = node.nodeName;
+    const items = tag === 'UL' || tag === 'OL' ? [...node.children].map((li, i) => (tag === 'UL' ? '• ' : `${i + 1}. `) + li.innerText) : [node.textContent];
+    const size = tag === 'H2' || tag === 'H1' ? 44 : 30, weight = tag === 'H2' || tag === 'H1' ? 700 : 400;
+    ctx.font = `${weight} ${size}px -apple-system, "PingFang TC", sans-serif`;
+    for (const text of items) {
+      for (const line of wrapText(ctx, text, W - M * 2)) {
+        if (y + size * 1.6 > H - M) { newPage(); ctx.font = `${weight} ${size}px -apple-system, "PingFang TC", sans-serif`; }
+        ctx.fillStyle = '#1c1c1e'; ctx.fillText(line, M, y); y += size * 1.6;
+      }
+    }
+    y += size * 0.5;
+  }
+  const out = [];
+  for (const c of pages) { const b = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.92)); out.push({ jpeg: new Uint8Array(await b.arrayBuffer()), wPx: W, hPx: H, wPt: 595.28, hPt: 841.89 }); }
+  offerFile(new File([buildPdf(out)], `${mod.name}.pdf`, { type: 'application/pdf' }), 'PDF 已準備好');
+}
+
+// ---------- 學習卡組 ----------
+function renderDeck() {
+  mod.cards = mod.cards || [];
+  $('#mod-actions').innerHTML = '';
+  modAction('＋ 新增卡片', () => cardDialog());
+  modAction('▶︎ 開始複習', () => studyDeck());
+  const body = $('#mod-body'); body.innerHTML = '';
+  const known = mod.cards.filter(c => (c.box || 0) >= 3).length;
+  const info = document.createElement('p'); info.className = 'muted deck-info';
+  info.textContent = mod.cards.length ? `共 ${mod.cards.length} 張，已熟悉 ${known} 張。點卡片可以編輯。` : '還沒有卡片。按右上角「＋ 新增卡片」，正面寫題目，背面寫答案。';
+  body.append(info);
+  const grid = document.createElement('div'); grid.className = 'card-grid';
+  for (const c of mod.cards) {
+    const b = document.createElement('button'); b.className = 'fcard';
+    b.innerHTML = `<div class="f"></div><div class="b"></div><span class="lv">${'●'.repeat(Math.min(c.box || 0, 5))}${'○'.repeat(5 - Math.min(c.box || 0, 5))}</span>`;
+    b.querySelector('.f').textContent = c.front; b.querySelector('.b').textContent = c.back;
+    b.onclick = () => cardDialog(c);
+    grid.append(b);
+  }
+  body.append(grid);
+}
+function cardDialog(c) {
+  const f = document.createElement('div');
+  f.innerHTML = `<label>正面（題目）<textarea id="cd-front" rows="3"></textarea></label><label>背面（答案）<textarea id="cd-back" rows="4"></textarea></label>`;
+  f.querySelector('#cd-front').value = c ? c.front : ''; f.querySelector('#cd-back').value = c ? c.back : '';
+  const save = (again) => {
+    const front = f.querySelector('#cd-front').value.trim(), back = f.querySelector('#cd-back').value.trim();
+    if (!front) { toast('請輸入正面'); return false; }
+    if (c) Object.assign(c, { front, back }); else mod.cards.push({ id: uid(), front, back, box: 0 });
+    saveMod(); renderDeck();
+    if (again) setTimeout(() => cardDialog(), 50);
+  };
+  formDialog(c ? '編輯卡片' : '新增卡片', f, c ? '儲存' : '儲存並繼續新增', () => save(!c),
+    c ? ['刪除', () => { mod.cards = mod.cards.filter(x => x !== c); saveMod(); renderDeck(); }] : null);
+  setTimeout(() => f.querySelector('#cd-front').focus(), 50);
+}
+// 複習：不熟的卡片優先出現（簡易間隔重複）
+function studyDeck() {
+  if (!mod.cards.length) return toast('先新增幾張卡片');
+  const queue = mod.cards.slice().sort((a, b) => (a.box || 0) - (b.box || 0) || Math.random() - 0.5).slice(0, 20);
+  let i = 0, flipped = false, right = 0;
+  const body = $('#mod-body');
+  const show = () => {
+    body.innerHTML = '';
+    if (i >= queue.length) {
+      body.innerHTML = `<div class="study-done"><h2>複習完成！</h2><p>${queue.length} 張裡答對 ${right} 張</p></div>`;
+      const b = document.createElement('button'); b.className = 'primary-btn'; b.textContent = '回到卡片列表'; b.onclick = renderDeck;
+      body.firstChild.append(b); return;
+    }
+    const c = queue[i];
+    const card = document.createElement('button'); card.className = 'study-card' + (flipped ? ' flipped' : '');
+    card.innerHTML = `<div class="side"></div><span class="hint">${flipped ? '答案' : '點一下翻面'}</span>`;
+    card.querySelector('.side').textContent = flipped ? c.back : c.front;
+    card.onclick = () => { flipped = !flipped; show(); };
+    const prog = document.createElement('p'); prog.className = 'muted'; prog.textContent = `${i + 1} / ${queue.length}`;
+    body.append(prog, card);
+    if (flipped) {
+      const row = document.createElement('div'); row.className = 'study-btns';
+      const no = document.createElement('button'); no.className = 'ghost big no'; no.textContent = '還不熟';
+      const ok = document.createElement('button'); ok.className = 'primary-btn big'; ok.textContent = '我會了';
+      no.onclick = () => { c.box = 0; i++; flipped = false; saveMod(); show(); };
+      ok.onclick = () => { c.box = (c.box || 0) + 1; right++; i++; flipped = false; saveMod(); show(); };
+      row.append(no, ok); body.append(row);
+    }
+  };
+  $('#mod-actions').innerHTML = ''; modAction('結束複習', renderDeck);
+  show();
+}
+
 // ---------- 版本更新 ----------
-const APP_VERSION = '1.8（2026/12/19）';
+const APP_VERSION = '1.9（2026/12/19）';
 function setupUpdates() {
   if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
   let reloading = false;
@@ -1501,4 +1773,5 @@ function setupUpdates() {
   const last = +localStorage.getItem('lastBackup');
   if (items.some(i => i.type === 'notebook') && (!last || Date.now() - last > 7 * 864e5)) setTimeout(() => toast('提醒：超過 7 天沒備份了，右上角 ⚙︎ 可以備份到 Google 雲端硬碟'), 800);
   setupUpdates();
+  $('#app-ver').textContent = '版本 ' + APP_VERSION;
 })();

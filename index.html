@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/icon-180.png">
 <link rel="icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=1.9">
 </head>
 <body>
 
@@ -27,6 +27,7 @@
   </header>
   <div id="crumbs" class="crumbs"></div>
   <main id="grid" class="grid"></main>
+  <p id="app-ver" class="app-ver"></p>
   <p id="empty" class="empty hidden">這裡還沒有東西。<br>按右上角「＋ 新增」建立第一本筆記。</p>
 </section>
 
@@ -77,6 +78,16 @@
   <input id="color-input" type="color" class="hidden-input">
 </section>
 
+<!-- 記帳本／文件／卡組 -->
+<section id="module" class="screen hidden">
+  <header class="mod-head">
+    <button id="mod-back" class="tb" aria-label="回首頁"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg></button>
+    <h1 id="mod-title"></h1>
+    <div id="mod-actions" class="mod-actions"></div>
+  </header>
+  <main id="mod-body" class="mod-body"></main>
+</section>
+
 <!-- 建立新 選單 -->
 <div id="sheet-new" class="sheet-backdrop hidden">
   <div class="sheet">
@@ -88,18 +99,19 @@
     <div class="list">
       <button data-act="quicknote"><span>📝</span>QuickNote</button>
       <button data-act="camera" data-name="掃描"><span>🧾</span>掃描文件</button>
-      <button data-act="soon" data-name="學習卡組"><span>🗂️</span>學習卡組<em>第 3 步</em></button>
+      <button data-act="deck"><span>🗂️</span>學習卡組</button>
+      <button data-act="ledger"><span>💰</span>記帳本</button>
       <button data-act="images"><span>🖼️</span>圖像</button>
       <button data-act="camera" data-name="拍照"><span>📷</span>拍照</button>
     </div>
     <div class="tiles">
       <button data-act="notebook"><span>📓</span>筆記本</button>
-      <button data-act="soon" data-name="白板"><span>🔳</span>白板<em>第 3 步</em></button>
-      <button data-act="soon" data-name="文本文檔"><span>📄</span>文本文檔<em>第 3 步</em></button>
+      <button data-act="whiteboard"><span>🔳</span>白板</button>
+      <button data-act="doc"><span>📄</span>文本文檔</button>
     </div>
     <div class="tiles two">
       <button data-act="import"><span>📥</span>匯入 PDF／圖片</button>
-      <button data-act="soon" data-name="快速錄音"><span>🎙️</span>快速錄音<em>第 3 步</em></button>
+      <button data-act="quickrec"><span>🎙️</span>快速錄音</button>
     </div>
   </div>
 </div>
@@ -144,6 +156,10 @@
 
 <div id="toast" class="toast hidden"></div>
 
-<script src="app.js"></script>
+<script>
+  // 如果程式出錯，直接顯示在畫面上，方便回報
+  window.addEventListener('error', function (e) { var t = document.getElementById('toast'); if (t) { t.textContent = '程式錯誤：' + (e.message || e); t.classList.remove('hidden'); } });
+</script>
+<script src="app.js?v=1.9"></script>
 </body>
 </html>
