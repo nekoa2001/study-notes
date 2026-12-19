@@ -5,8 +5,9 @@
 const PAGE_W = 1000, PAGE_H = 1414;           // 頁面座標（A4 比例）
 const PAPERS = { blank: '空白', lined: '橫線', grid: '方格', dots: '點陣' };
 const COVERS = ['#5b6cf0', '#ef6f6c', '#f4a259', '#5fb49c', '#8e7dbe', '#3d405b', '#c9cba3', '#9aa0a6'];
-const INKS = ['#1c1c1e', '#1f5fd1', '#d12f2f', '#1d8a4c', '#8a3ffc'];
-const HL_INKS = ['#ffe14d', '#7dff8a', '#7fd4ff', '#ff9ad5', '#ffb86b'];
+const INKS = ['#e53935', '#5aa9e6', '#1c1c1e', '#6a3fb5', '#f08a24', '#2a52be'];
+const TONES = { cream: '#fbf7e9', white: '#ffffff' };
+const HL_INKS = ['#ffe14d', '#7dff8a', '#7fd4ff', '#ff9ad5', '#ffb86b', '#c9a7ff'];
 const WIDTHS = { pen: [2, 4, 7], highlighter: [16, 26, 38], eraser: [12, 24, 44] };
 
 // ---------- 工具 ----------
@@ -53,7 +54,7 @@ const DB = {
 let items = [];                 // 所有資料夾與筆記本
 let currentFolder = null;       // 首頁目前所在資料夾
 const settings = Object.assign(
-  { tool: 'pen', penColor: INKS[0], hlColor: HL_INKS[0], width: { pen: 1, highlighter: 1, eraser: 1 }, pencilOnly: true },
+  { tool: 'pen', penKind: 'fountain', penColor: INKS[2], hlColor: HL_INKS[0], width: { pen: 1, highlighter: 1, eraser: 1 }, pencilOnly: true, customPen: [], customHl: [] },
   JSON.parse(localStorage.getItem('settings') || '{}')
 );
 const saveSettings = () => localStorage.setItem('settings', JSON.stringify(settings));
@@ -200,14 +201,14 @@ $('#sheet-new').addEventListener('click', async (e) => {
   if (act === 'quicknote') {
     const d = new Date();
     const name = `QuickNote ${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-    const nb = await createNotebook(name, '#9aa0a6', 'lined');
+    const nb = await createNotebook(name, '#9aa0a6', 'grid', 'cream');
     openNotebook(nb.id);
   }
 });
 
-let nbCover = COVERS[0], nbPaper = 'lined';
-function openNotebookDialog() {
-  $('#nb-name').value = '';
+let nbCover = COVERS[0], nbPaper = 'grid', nbTone = 'cream';
+function openNotebookDialog(keep) {
+  if (!keep) $('#nb-name').value = '';
   const sw = $('#cover-colors'); sw.innerHTML = '';
   COVERS.forEach(c => {
     const b = document.createElement('button'); b.className = 'swatch' + (c === nbCover ? ' on' : ''); b.style.background = c;
@@ -218,25 +219,33 @@ function openNotebookDialog() {
   Object.entries(PAPERS).forEach(([k, label]) => {
     const b = document.createElement('button'); b.className = 'paper-opt' + (k === nbPaper ? ' on' : '');
     const cv = document.createElement('canvas'); cv.width = 120; cv.height = 170;
-    drawPaper(cv.getContext('2d'), k, 120 / PAGE_W);
+    drawPaper(cv.getContext('2d'), k, 120 / PAGE_W, nbTone);
     b.append(cv, label);
     b.onclick = () => { nbPaper = k; pc.querySelectorAll('.paper-opt').forEach(x => x.classList.toggle('on', x === b)); };
     pc.append(b);
   });
+  const tn = $('#tone-choices'); tn.innerHTML = '';
+  Object.entries({ cream: '米黃', white: '白色' }).forEach(([k, label]) => {
+    const b = document.createElement('button'); b.className = 'tone-opt' + (k === nbTone ? ' on' : '');
+    b.innerHTML = `<i style="background:${TONES[k]}"></i>${label}`;
+    b.onclick = () => { nbTone = k; openNotebookDialog(true); };
+    tn.append(b);
+  });
   openDlg('#dlg-notebook');
+  if (arguments[0]) return;
   setTimeout(() => $('#nb-name').focus(), 50);
 }
 $('#nb-create').onclick = async () => {
   const name = $('#nb-name').value.trim() || '未命名筆記本';
   closeDlg('#dlg-notebook');
-  const nb = await createNotebook(name, nbCover, nbPaper);
+  const nb = await createNotebook(name, nbCover, nbPaper, nbTone);
   openNotebook(nb.id);
 };
 
-async function createNotebook(name, cover, paper) {
+async function createNotebook(name, cover, paper, tone = 'cream') {
   const now = Date.now();
-  const page = { id: uid(), notebookId: null, paper, strokes: [] };
-  const nb = { id: uid(), type: 'notebook', name, parentId: currentFolder, cover, paper, pageIds: [page.id], created: now, updated: now };
+  const page = { id: uid(), notebookId: null, paper, tone, strokes: [] };
+  const nb = { id: uid(), type: 'notebook', name, parentId: currentFolder, cover, paper, tone, pageIds: [page.id], created: now, updated: now };
   page.notebookId = nb.id;
   await DB.put('pages', page); await DB.put('items', nb);
   await loadItems();
@@ -244,8 +253,8 @@ async function createNotebook(name, cover, paper) {
 }
 
 // ================= 紙張與筆劃繪製 =================
-function drawPaper(ctx, paper, s) {
-  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, PAGE_W * s, PAGE_H * s);
+function drawPaper(ctx, paper, s, tone) {
+  ctx.fillStyle = TONES[tone] || '#fff'; ctx.fillRect(0, 0, PAGE_W * s, PAGE_H * s);
   ctx.save(); ctx.scale(s, s);
   const gap = 40;
   if (paper === 'lined') {
@@ -278,7 +287,7 @@ function drawStroke(ctx, st, s) {
     ctx.stroke();
   } else {
     ctx.strokeStyle = st.c; ctx.fillStyle = st.c;
-    const wOf = (pr) => st.w * (0.35 + pr * 1.1);
+    const wOf = st.k === 'ball' ? () => st.w : (pr) => st.w * (0.35 + pr * 1.1);
     if (n === 1) { ctx.beginPath(); ctx.arc(p[0], p[1], wOf(p[2]) / 2, 0, Math.PI * 2); ctx.fill(); ctx.restore(); return; }
     // 以中點做二次曲線，讓線條平滑；每段依壓力改變粗細
     let mx = p[0], my = p[1];
@@ -324,41 +333,73 @@ async function closeNotebook() {
 }
 $('#btn-back').onclick = closeNotebook;
 
+const ICON = {
+  fountain: '<svg viewBox="0 0 24 24"><path d="M12 3l5 7-5 11-5-11z"/><path d="M12 10v5"/><circle cx="12" cy="10" r="1"/></svg>',
+  ball: '<svg viewBox="0 0 24 24"><path d="M4 20l1-5L16 4l4 4L9 19z"/><path d="M4 20l5-1"/></svg>',
+  highlighter: '<svg viewBox="0 0 24 24"><path d="M9 15l-3 3h5l1-1"/><path d="M9 15l8-11 4 3-8 11z"/><path d="M3 21h18"/></svg>',
+  eraser: '<svg viewBox="0 0 24 24"><path d="M8 20h12"/><path d="M4 15l9-11 7 6-9 10H8z"/><path d="M9 9l7 6"/></svg>',
+};
 function buildToolbar() {
+  const tool = settings.tool;
   document.querySelectorAll('.tool').forEach(b => {
-    b.classList.toggle('on', b.dataset.tool === settings.tool);
+    b.classList.toggle('on', b.dataset.tool === tool);
     b.onclick = () => { settings.tool = b.dataset.tool; saveSettings(); buildToolbar(); };
   });
-  const colors = $('#colors'); colors.innerHTML = '';
-  const tool = settings.tool;
-  colors.classList.toggle('hidden', tool === 'eraser');
-  const palette = tool === 'highlighter' ? HL_INKS : INKS;
-  const cur = tool === 'highlighter' ? settings.hlColor : settings.penColor;
-  palette.forEach(c => {
-    const b = document.createElement('button'); b.className = 'color-dot' + (c === cur ? ' on' : ''); b.style.background = c;
-    b.onclick = () => { if (tool === 'highlighter') settings.hlColor = c; else settings.penColor = c; saveSettings(); buildToolbar(); };
-    colors.append(b);
+  // 筆的種類
+  const kinds = $('#pen-kinds'); kinds.innerHTML = '';
+  const kindList = tool === 'pen' ? [['fountain', '鋼筆（有壓力感應）'], ['ball', '原子筆（粗細固定）']] : [[tool, '']];
+  kindList.forEach(([k, title]) => {
+    const b = document.createElement('button'); b.className = 'pk' + (tool !== 'pen' || settings.penKind === k ? ' on' : '');
+    b.innerHTML = ICON[k]; b.title = title;
+    if (tool === 'pen') b.onclick = () => { settings.penKind = k; saveSettings(); buildToolbar(); toast(title); };
+    kinds.append(b);
   });
+  // 粗細
   const widths = $('#widths'); widths.innerHTML = '';
   [0, 1, 2].forEach(i => {
-    const b = document.createElement('button'); b.className = 'width-btn' + (settings.width[tool] === i ? ' on' : '');
-    const d = 5 + i * 5; b.innerHTML = `<i style="width:${d}px;height:${d}px"></i>`;
+    const b = document.createElement('button'); b.className = 'wd' + (settings.width[tool] === i ? ' on' : '');
+    b.innerHTML = `<i style="height:${[2, 4, 7][i]}px"></i>`;
     b.onclick = () => { settings.width[tool] = i; saveSettings(); buildToolbar(); };
     widths.append(b);
   });
-  $('#btn-pencil').classList.toggle('on', settings.pencilOnly);
+  // 顏色
+  const colors = $('#colors'); colors.innerHTML = '';
+  const hl = tool === 'highlighter';
+  $('#colors-sep').classList.toggle('hidden', tool === 'eraser');
+  colors.classList.toggle('hidden', tool === 'eraser');
+  const palette = [...(hl ? HL_INKS : INKS), ...(hl ? settings.customHl : settings.customPen)];
+  const cur = hl ? settings.hlColor : settings.penColor;
+  palette.forEach(c => {
+    const b = document.createElement('button'); b.className = 'cl' + (c === cur ? ' on' : '');
+    b.innerHTML = `<i style="background:${c}"></i>`;
+    b.onclick = () => { if (hl) settings.hlColor = c; else settings.penColor = c; saveSettings(); buildToolbar(); };
+    colors.append(b);
+  });
+  const add = document.createElement('button'); add.className = 'cl add'; add.innerHTML = '<i>＋</i>'; add.title = '自訂顏色';
+  add.onclick = () => { const ci = $('#color-input'); ci.value = cur; ci.click(); };
+  colors.append(add);
   $('#pages').classList.toggle('pencil-only', settings.pencilOnly);
 }
-$('#btn-pencil').onclick = () => {
-  settings.pencilOnly = !settings.pencilOnly; saveSettings(); buildToolbar();
-  toast(settings.pencilOnly ? '只用 Apple Pencil 書寫，手指用來捲動' : '手指也可以書寫（要捲動請拖曳頁面兩旁的灰色區域）');
-};
+$('#color-input').addEventListener('change', (e) => {
+  const c = e.target.value, hl = settings.tool === 'highlighter';
+  const list = hl ? settings.customHl : settings.customPen;
+  if (![...(hl ? HL_INKS : INKS), ...list].includes(c)) { list.push(c); if (list.length > 6) list.shift(); }
+  if (hl) settings.hlColor = c; else settings.penColor = c;
+  saveSettings(); buildToolbar();
+});
+document.querySelectorAll('.tb.soon').forEach(b => b.onclick = () => toast(`「${b.dataset.soon}」之後會加入`));
+$('#btn-more').onclick = () => showMenu('更多', [
+  [(settings.pencilOnly ? '✓ ' : '') + '只用 Apple Pencil 書寫（手指用來捲動）', () => {
+    settings.pencilOnly = !settings.pencilOnly; saveSettings(); buildToolbar();
+    toast(settings.pencilOnly ? '只用 Apple Pencil 書寫，手指用來捲動' : '手指也可以書寫（要捲動請用兩旁空白處）');
+  }],
+]);
 
 function layoutPages() {
   const wrap = $('#pages');
   if (ed.observer) ed.observer.disconnect();
   wrap.innerHTML = ''; ed.pageEls.clear();
-  const avail = Math.min(wrap.clientWidth - 24, 1000);
+  const avail = Math.min(wrap.clientWidth, 1100);
   ed.scale = avail / PAGE_W;
   ed.dpr = Math.min(window.devicePixelRatio || 1, 2);
   ed.observer = new IntersectionObserver(onPageVisibility, { root: wrap, rootMargin: '1200px 0px' });
@@ -393,7 +434,7 @@ function onPageVisibility(entries) {
 function renderPage(pg) {
   const el = ed.pageEls.get(pg.id); const cv = el && el.querySelector('canvas'); if (!cv) return;
   const ctx = cv.getContext('2d'); const s = ed.scale * ed.dpr;
-  drawPaper(ctx, pg.paper, s);
+  drawPaper(ctx, pg.paper, s, pg.tone);
   for (const st of pg.strokes) drawStroke(ctx, st, s);
 }
 
@@ -419,7 +460,7 @@ function attachDrawing(cv, pg) {
     const [x, y] = toPage(e);
     if (settings.tool === 'eraser') { erased = []; eraseAt(pg, x, y, erased); return; }
     const hl = settings.tool === 'highlighter';
-    cur = { t: hl ? 'hl' : 'pen', c: hl ? settings.hlColor : settings.penColor, w: WIDTHS[settings.tool][settings.width[settings.tool]], p: [x, y, pressureOf(e)] };
+    cur = { t: hl ? 'hl' : 'pen', k: hl ? undefined : settings.penKind, c: hl ? settings.hlColor : settings.penColor, w: WIDTHS[settings.tool][settings.width[settings.tool]], p: [x, y, pressureOf(e)] };
     overlay = document.createElement('canvas'); overlay.width = cv.width; overlay.height = cv.height;
     overlay.style.pointerEvents = 'none';
     cv.parentNode.append(overlay); drawLive();
@@ -502,7 +543,7 @@ $('#btn-redo').onclick = () => { const a = ed.redo.pop(); if (!a) return; applyA
 
 // ---------- 新增頁面 ----------
 $('#btn-addpage').onclick = async () => {
-  const pg = { id: uid(), notebookId: ed.nb.id, paper: ed.nb.paper, strokes: [] };
+  const pg = { id: uid(), notebookId: ed.nb.id, paper: ed.nb.paper, tone: ed.nb.tone, strokes: [] };
   ed.pages.push(pg); ed.nb.pageIds.push(pg.id); ed.nb.updated = Date.now();
   await DB.put('pages', pg); await DB.put('items', ed.nb);
   addPageEl(pg); updateIndicator();
