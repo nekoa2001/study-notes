@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Sean的筆記</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Sean的筆記">
+<meta name="theme-color" content="#f4f4f6">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- 首頁 -->
+<section id="home" class="screen">
+  <header class="topbar">
+    <button id="btn-up" class="icon-btn hidden" aria-label="上一層">‹</button>
+    <h1 id="home-title">Sean的筆記</h1>
+    <div class="spacer"></div>
+    <button id="btn-new" class="primary-btn">＋ 新增</button>
+  </header>
+  <div id="crumbs" class="crumbs"></div>
+  <main id="grid" class="grid"></main>
+  <p id="empty" class="empty hidden">這裡還沒有東西。<br>按右上角「＋ 新增」建立第一本筆記。</p>
+</section>
+
+<!-- 筆記本編輯 -->
+<section id="editor" class="screen hidden">
+  <header class="toolbar">
+    <button id="btn-back" class="icon-btn" aria-label="返回">‹</button>
+    <span id="nb-title" class="nb-title"></span>
+    <div class="tool-group">
+      <button class="tool" data-tool="pen" title="筆">✒️</button>
+      <button class="tool" data-tool="highlighter" title="螢光筆">🖍️</button>
+      <button class="tool" data-tool="eraser" title="橡皮擦">🧽</button>
+    </div>
+    <div class="tool-group" id="colors"></div>
+    <div class="tool-group" id="widths"></div>
+    <div class="tool-group">
+      <button id="btn-undo" class="icon-btn" title="復原">↶</button>
+      <button id="btn-redo" class="icon-btn" title="重做">↷</button>
+    </div>
+    <div class="spacer"></div>
+    <button id="btn-pencil" class="chip" title="開啟時只有 Apple Pencil 能書寫，手指用來捲動">✏️ 只用筆</button>
+    <button id="btn-addpage" class="chip">＋ 頁面</button>
+  </header>
+  <div id="pages" class="pages"></div>
+  <div id="page-ind" class="page-ind"></div>
+</section>
+
+<!-- 建立新 選單 -->
+<div id="sheet-new" class="sheet-backdrop hidden">
+  <div class="sheet">
+    <div class="handle"></div>
+    <h2>建立新</h2>
+    <div class="list">
+      <button data-act="folder"><span>📁</span>資料夾</button>
+    </div>
+    <div class="list">
+      <button data-act="quicknote"><span>📝</span>QuickNote</button>
+      <button data-act="soon" data-name="掃描文件"><span>🧾</span>掃描文件<em>第 2 步</em></button>
+      <button data-act="soon" data-name="學習卡組"><span>🗂️</span>學習卡組<em>第 3 步</em></button>
+      <button data-act="soon" data-name="圖像"><span>🖼️</span>圖像<em>第 2 步</em></button>
+      <button data-act="soon" data-name="拍照"><span>📷</span>拍照<em>第 2 步</em></button>
+    </div>
+    <div class="tiles">
+      <button data-act="notebook"><span>📓</span>筆記本</button>
+      <button data-act="soon" data-name="白板"><span>🔳</span>白板<em>第 3 步</em></button>
+      <button data-act="soon" data-name="文本文檔"><span>📄</span>文本文檔<em>第 3 步</em></button>
+    </div>
+    <div class="tiles two">
+      <button data-act="soon" data-name="匯入"><span>📥</span>匯入<em>第 2 步</em></button>
+      <button data-act="soon" data-name="快速錄音"><span>🎙️</span>快速錄音<em>第 3 步</em></button>
+    </div>
+  </div>
+</div>
+
+<!-- 新筆記本對話框 -->
+<div id="dlg-notebook" class="sheet-backdrop hidden">
+  <div class="dialog">
+    <h2>新筆記本</h2>
+    <label>名稱<input id="nb-name" type="text" placeholder="例如：微積分"></label>
+    <div class="label">封面顏色</div>
+    <div id="cover-colors" class="swatches"></div>
+    <div class="label">紙張</div>
+    <div id="paper-choices" class="papers"></div>
+    <div class="actions">
+      <button class="ghost" data-close>取消</button>
+      <button id="nb-create" class="primary-btn">建立</button>
+    </div>
+  </div>
+</div>
+
+<!-- 通用輸入 / 選單 -->
+<div id="dlg-prompt" class="sheet-backdrop hidden">
+  <div class="dialog">
+    <h2 id="prompt-title"></h2>
+    <input id="prompt-input" type="text">
+    <div class="actions">
+      <button class="ghost" data-close>取消</button>
+      <button id="prompt-ok" class="primary-btn">確定</button>
+    </div>
+  </div>
+</div>
+
+<div id="dlg-menu" class="sheet-backdrop hidden">
+  <div class="dialog menu">
+    <h2 id="menu-title"></h2>
+    <div id="menu-items"></div>
+    <div class="actions"><button class="ghost" data-close>取消</button></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
