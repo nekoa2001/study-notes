@@ -54,7 +54,7 @@ const DB = {
 let items = [];                 // 所有資料夾與筆記本
 let currentFolder = null;       // 首頁目前所在資料夾
 const settings = Object.assign(
-  { tool: 'pen', penKind: 'fountain', penColor: INKS[2], hlColor: HL_INKS[0], width: { pen: 1, highlighter: 1, eraser: 1 }, pencilOnly: true, customPen: [], customHl: [] },
+  { tool: 'pen', penKind: 'fountain', penColor: INKS[2], hlColor: HL_INKS[0], width: { pen: 1, highlighter: 1, eraser: 1 }, pencilOnly: true, customPen: [], customHl: [], eraserKind: 'partial' },
   JSON.parse(localStorage.getItem('settings') || '{}')
 );
 const saveSettings = () => localStorage.setItem('settings', JSON.stringify(settings));
@@ -308,16 +308,19 @@ function drawStroke(ctx, st, s) {
 
 // ================= 編輯器 =================
 const ed = {
-  nb: null, pages: [], pageEls: new Map(), scale: 1, dpr: 1,
+  nb: null, pages: [], pageEls: new Map(),
+  base: 1, zoom: 1, scale: 1, dpr: 1, px: 1,   // scale = base × zoom（螢幕 px / 頁面單位）；px = 畫布解析度
   undo: [], redo: [], saveTimers: new Map(), observer: null,
+  sel: null,            // 套索選取 { pg, strokes: [], box: {x,y,w,h} }
+  cancelTouch: null,    // 手指書寫時，雙指縮放開始要取消
 };
+const MAX_PX = 3;       // 畫布解析度上限，避免 iPad 記憶體不足
 
 async function openNotebook(id) {
   const nb = await DB.get('items', id); if (!nb) return;
   ed.nb = nb;
-  ed.pages = await Promise.all(nb.pageIds.map(pid => DB.get('pages', pid)));
-  ed.pages = ed.pages.filter(Boolean);
-  ed.undo = []; ed.redo = [];
+  ed.pages = (await Promise.all(nb.pageIds.map(pid => DB.get('pages', pid)))).filter(Boolean);
+  ed.undo = []; ed.redo = []; ed.sel = null; ed.zoom = 1;
   $('#nb-title').textContent = nb.name;
   $('#home').classList.add('hidden'); $('#editor').classList.remove('hidden');
   buildToolbar(); layoutPages(); updateUndoButtons();
@@ -327,91 +330,110 @@ async function openNotebook(id) {
 async function closeNotebook() {
   await flushSaves();
   if (ed.observer) ed.observer.disconnect();
-  $('#pages').innerHTML = ''; ed.pageEls.clear();
+  $('#pages-inner').innerHTML = ''; ed.pageEls.clear(); ed.sel = null;
+  closeThumbs();
   $('#editor').classList.add('hidden'); $('#home').classList.remove('hidden');
   await loadItems(); renderHome();
 }
 $('#btn-back').onclick = closeNotebook;
 
+// ---------- 工具列與調色盤 ----------
 const ICON = {
   fountain: '<svg viewBox="0 0 24 24"><path d="M12 3l5 7-5 11-5-11z"/><path d="M12 10v5"/><circle cx="12" cy="10" r="1"/></svg>',
   ball: '<svg viewBox="0 0 24 24"><path d="M4 20l1-5L16 4l4 4L9 19z"/><path d="M4 20l5-1"/></svg>',
   highlighter: '<svg viewBox="0 0 24 24"><path d="M9 15l-3 3h5l1-1"/><path d="M9 15l8-11 4 3-8 11z"/><path d="M3 21h18"/></svg>',
-  eraser: '<svg viewBox="0 0 24 24"><path d="M8 20h12"/><path d="M4 15l9-11 7 6-9 10H8z"/><path d="M9 9l7 6"/></svg>',
+  partial: '<svg viewBox="0 0 24 24"><path d="M8 20h12"/><path d="M4 15l9-11 7 6-9 10H8z"/><path d="M9 9l7 6"/></svg>',
+  stroke: '<svg viewBox="0 0 24 24"><path d="M3 17c3-6 6-6 9 0s6 6 9 0" stroke-dasharray="2 2.5"/><path d="M5 5l14 14M19 5L5 19"/></svg>',
+  lasso: '<svg viewBox="0 0 24 24"><path d="M12 4c5 0 8 2 8 5s-3 5-8 5-8-2-8-5 3-5 8-5z" stroke-dasharray="3 2"/><path d="M6 13c-1 2 0 4 2 4s2 2 1 4"/></svg>',
 };
 function buildToolbar() {
   const tool = settings.tool;
   document.querySelectorAll('.tool').forEach(b => {
     b.classList.toggle('on', b.dataset.tool === tool);
-    b.onclick = () => { settings.tool = b.dataset.tool; saveSettings(); buildToolbar(); };
+    b.onclick = () => { settings.tool = b.dataset.tool; saveSettings(); if (settings.tool !== 'lasso') clearSel(); buildToolbar(); };
   });
-  // 筆的種類
+  // 種類
   const kinds = $('#pen-kinds'); kinds.innerHTML = '';
-  const kindList = tool === 'pen' ? [['fountain', '鋼筆（有壓力感應）'], ['ball', '原子筆（粗細固定）']] : [[tool, '']];
+  const kindList = tool === 'pen' ? [['fountain', '鋼筆（有壓力感應）'], ['ball', '原子筆（粗細固定）']]
+    : tool === 'eraser' ? [['partial', '局部橡皮擦'], ['stroke', '整條橡皮擦']]
+    : [[tool, '']];
+  const curKind = tool === 'pen' ? settings.penKind : tool === 'eraser' ? settings.eraserKind : tool;
   kindList.forEach(([k, title]) => {
-    const b = document.createElement('button'); b.className = 'pk' + (tool !== 'pen' || settings.penKind === k ? ' on' : '');
+    const b = document.createElement('button'); b.className = 'pk' + (curKind === k ? ' on' : '');
     b.innerHTML = ICON[k]; b.title = title;
-    if (tool === 'pen') b.onclick = () => { settings.penKind = k; saveSettings(); buildToolbar(); toast(title); };
+    if (kindList.length > 1) b.onclick = () => {
+      if (tool === 'pen') settings.penKind = k; else settings.eraserKind = k;
+      saveSettings(); buildToolbar(); toast(title);
+    };
     kinds.append(b);
   });
   // 粗細
   const widths = $('#widths'); widths.innerHTML = '';
-  [0, 1, 2].forEach(i => {
+  widths.classList.toggle('hidden', tool === 'lasso'); $('#widths-sep').classList.toggle('hidden', tool === 'lasso');
+  if (tool !== 'lasso') [0, 1, 2].forEach(i => {
     const b = document.createElement('button'); b.className = 'wd' + (settings.width[tool] === i ? ' on' : '');
     b.innerHTML = `<i style="height:${[2, 4, 7][i]}px"></i>`;
     b.onclick = () => { settings.width[tool] = i; saveSettings(); buildToolbar(); };
     widths.append(b);
   });
-  // 顏色
+  // 顏色（套索時：點顏色會改選取筆跡的顏色）
   const colors = $('#colors'); colors.innerHTML = '';
   const hl = tool === 'highlighter';
   $('#colors-sep').classList.toggle('hidden', tool === 'eraser');
   colors.classList.toggle('hidden', tool === 'eraser');
   const palette = [...(hl ? HL_INKS : INKS), ...(hl ? settings.customHl : settings.customPen)];
-  const cur = hl ? settings.hlColor : settings.penColor;
+  const cur = tool === 'lasso' ? null : hl ? settings.hlColor : settings.penColor;
   palette.forEach(c => {
     const b = document.createElement('button'); b.className = 'cl' + (c === cur ? ' on' : '');
     b.innerHTML = `<i style="background:${c}"></i>`;
-    b.onclick = () => { if (hl) settings.hlColor = c; else settings.penColor = c; saveSettings(); buildToolbar(); };
+    b.onclick = () => pickColor(c);
     colors.append(b);
   });
   const add = document.createElement('button'); add.className = 'cl add'; add.innerHTML = '<i>＋</i>'; add.title = '自訂顏色';
-  add.onclick = () => { const ci = $('#color-input'); ci.value = cur; ci.click(); };
+  add.onclick = () => { const ci = $('#color-input'); ci.value = cur || '#000000'; ci.click(); };
   colors.append(add);
   $('#pages').classList.toggle('pencil-only', settings.pencilOnly);
+}
+function pickColor(c) {
+  if (settings.tool === 'lasso') { recolorSel(c); return; }
+  if (settings.tool === 'highlighter') settings.hlColor = c; else settings.penColor = c;
+  saveSettings(); buildToolbar();
 }
 $('#color-input').addEventListener('change', (e) => {
   const c = e.target.value, hl = settings.tool === 'highlighter';
   const list = hl ? settings.customHl : settings.customPen;
   if (![...(hl ? HL_INKS : INKS), ...list].includes(c)) { list.push(c); if (list.length > 6) list.shift(); }
-  if (hl) settings.hlColor = c; else settings.penColor = c;
-  saveSettings(); buildToolbar();
+  saveSettings(); pickColor(c); buildToolbar();
 });
 document.querySelectorAll('.tb.soon').forEach(b => b.onclick = () => toast(`「${b.dataset.soon}」之後會加入`));
 $('#btn-more').onclick = () => showMenu('更多', [
-  [(settings.pencilOnly ? '✓ ' : '') + '只用 Apple Pencil 書寫（手指用來捲動）', () => {
+  [(settings.pencilOnly ? '✓ ' : '') + '只用 Apple Pencil 書寫（手指用來捲動和縮放）', () => {
     settings.pencilOnly = !settings.pencilOnly; saveSettings(); buildToolbar();
-    toast(settings.pencilOnly ? '只用 Apple Pencil 書寫，手指用來捲動' : '手指也可以書寫（要捲動請用兩旁空白處）');
+    toast(settings.pencilOnly ? '只用 Apple Pencil 書寫，手指用來捲動' : '一根手指書寫，兩根手指捲動和縮放');
   }],
+  ['縮放回到符合寬度', () => setZoom(1)],
 ]);
 
+// ---------- 版面與縮放 ----------
 function layoutPages() {
-  const wrap = $('#pages');
+  const wrap = $('#pages'), inner = $('#pages-inner');
   if (ed.observer) ed.observer.disconnect();
-  wrap.innerHTML = ''; ed.pageEls.clear();
-  const avail = Math.min(wrap.clientWidth, 1100);
-  ed.scale = avail / PAGE_W;
+  inner.innerHTML = ''; ed.pageEls.clear(); ed.sel = null;
+  ed.base = Math.min(wrap.clientWidth, 1100) / PAGE_W;
   ed.dpr = Math.min(window.devicePixelRatio || 1, 2);
-  ed.observer = new IntersectionObserver(onPageVisibility, { root: wrap, rootMargin: '1200px 0px' });
-  ed.pages.forEach(pg => addPageEl(pg));
+  computeScale();
+  ed.observer = new IntersectionObserver(onPageVisibility, { root: wrap, rootMargin: '600px 300px' });
+  ed.pages.forEach((pg, i) => addPageEl(pg, i));
   updateIndicator();
 }
+function computeScale() { ed.scale = ed.base * ed.zoom; ed.px = Math.min(ed.scale * ed.dpr, MAX_PX); }
 
-function addPageEl(pg) {
+function addPageEl(pg, index) {
   const el = document.createElement('div'); el.className = 'page';
   el.style.width = PAGE_W * ed.scale + 'px'; el.style.height = PAGE_H * ed.scale + 'px';
   el.dataset.id = pg.id;
-  $('#pages').append(el);
+  const inner = $('#pages-inner');
+  inner.insertBefore(el, inner.children[index] || null);
   ed.pageEls.set(pg.id, el);
   ed.observer.observe(el);
 }
@@ -421,98 +443,167 @@ function onPageVisibility(entries) {
   for (const en of entries) {
     const el = en.target, pg = ed.pages.find(p => p.id === el.dataset.id);
     if (!pg) continue;
-    if (en.isIntersecting && !el.firstChild) {
+    const has = el.querySelector('canvas');
+    if (en.isIntersecting && !has) {
       const cv = document.createElement('canvas');
-      cv.width = Math.round(PAGE_W * ed.scale * ed.dpr); cv.height = Math.round(PAGE_H * ed.scale * ed.dpr);
-      el.append(cv); attachDrawing(cv, pg); renderPage(pg);
-    } else if (!en.isIntersecting && el.firstChild) {
-      const cv = el.firstChild; cv.width = cv.height = 0; el.innerHTML = '';
+      sizeCanvas(cv); el.prepend(cv); attachDrawing(cv, pg); renderPage(pg);
+    } else if (!en.isIntersecting && has) {
+      if (ed.sel && ed.sel.pg === pg) clearSel();
+      has.width = has.height = 0; el.innerHTML = '';
     }
   }
 }
+function sizeCanvas(cv) { cv.width = Math.round(PAGE_W * ed.px); cv.height = Math.round(PAGE_H * ed.px); }
 
-function renderPage(pg) {
-  const el = ed.pageEls.get(pg.id); const cv = el && el.querySelector('canvas'); if (!cv) return;
-  const ctx = cv.getContext('2d'); const s = ed.scale * ed.dpr;
-  drawPaper(ctx, pg.paper, s, pg.tone);
-  for (const st of pg.strokes) drawStroke(ctx, st, s);
+// 縮放：先用 CSS 改大小（流暢），停手後再以新解析度重畫
+function setZoom(z, cx, cy) {
+  z = Math.max(0.5, Math.min(3, z));
+  const wrap = $('#pages'), r = wrap.getBoundingClientRect();
+  if (cx === undefined) { cx = r.left + r.width / 2; cy = r.top + r.height / 2; }
+  const ox = cx - r.left, oy = cy - r.top, k = z / ed.zoom;
+  const sx = (wrap.scrollLeft + ox) * k - ox, sy = (wrap.scrollTop + oy) * k - oy;
+  ed.zoom = z; computeScale();
+  for (const el of ed.pageEls.values()) { el.style.width = PAGE_W * ed.scale + 'px'; el.style.height = PAGE_H * ed.scale + 'px'; }
+  wrap.scrollLeft = sx; wrap.scrollTop = sy;
+  updateSelBox();
+  clearTimeout(setZoom._t); setZoom._t = setTimeout(rerenderCanvases, 180);
+}
+function rerenderCanvases() {
+  for (const pg of ed.pages) {
+    const el = ed.pageEls.get(pg.id), cv = el && el.querySelector('canvas');
+    if (cv && (cv.width !== Math.round(PAGE_W * ed.px))) { sizeCanvas(cv); renderPage(pg); }
+  }
 }
 
+function renderPage(pg, override) {
+  const el = ed.pageEls.get(pg.id); const cv = el && el.querySelector('canvas'); if (!cv) return;
+  const ctx = cv.getContext('2d'); const s = cv.width / PAGE_W;
+  drawPaper(ctx, pg.paper, s, pg.tone);
+  for (const st of pg.strokes) if (!override || !override.hide.has(st)) drawStroke(ctx, st, s);
+  if (override) for (const st of override.show) drawStroke(ctx, st, s);
+}
+
+// ---------- 書寫、橡皮擦、套索 ----------
 function attachDrawing(cv, pg) {
-  let cur = null, overlay = null, erased = null, pid = null, raf = 0;
+  let mode = null, pid = null, raf = 0, overlay = null;
+  let cur = null;                 // 書寫中的筆劃
+  let before = null;              // 橡皮擦開始前的筆劃
+  let lasso = null;               // 套索路徑
+  let drag = null;                // 移動 / 縮放選取
   const toPage = (e) => {
     const r = cv.getBoundingClientRect();
     return [(e.clientX - r.left) / r.width * PAGE_W, (e.clientY - r.top) / r.height * PAGE_H];
   };
   const pressureOf = (e) => (e.pointerType === 'pen' ? (e.pressure || 0.5) : 0.5);
   const allowed = (e) => e.pointerType === 'pen' || e.pointerType === 'mouse' || !settings.pencilOnly;
-
-  const drawLive = () => {
-    raf = 0; if (!overlay || !cur) return;
-    const ctx = overlay.getContext('2d'); ctx.clearRect(0, 0, overlay.width, overlay.height);
-    drawStroke(ctx, cur, ed.scale * ed.dpr);
+  const makeOverlay = () => {
+    overlay = document.createElement('canvas'); overlay.width = cv.width; overlay.height = cv.height;
+    overlay.className = 'overlay'; cv.after(overlay);
   };
+  const drawLive = () => {
+    raf = 0; if (!overlay) return;
+    const ctx = overlay.getContext('2d'), s = overlay.width / PAGE_W;
+    ctx.clearRect(0, 0, overlay.width, overlay.height);
+    if (cur) drawStroke(ctx, cur, s);
+    if (lasso) {
+      ctx.save(); ctx.scale(s, s); ctx.setLineDash([8, 6]); ctx.lineWidth = 2; ctx.strokeStyle = '#4f46e5';
+      ctx.fillStyle = 'rgba(79,70,229,.06)';
+      ctx.beginPath(); lasso.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.restore();
+    }
+  };
+  const cleanup = () => { if (overlay) { overlay.remove(); overlay = null; } cur = null; lasso = null; drag = null; before = null; mode = null; pid = null; ed.cancelTouch = null; };
 
   cv.addEventListener('pointerdown', (e) => {
     if (!allowed(e) || pid !== null) return;
     e.preventDefault();
     pid = e.pointerId; cv.setPointerCapture(pid);
+    if (e.pointerType === 'touch') ed.cancelTouch = () => { if (mode === 'draw') { cleanup(); } };
     const [x, y] = toPage(e);
-    if (settings.tool === 'eraser') { erased = []; eraseAt(pg, x, y, erased); return; }
-    const hl = settings.tool === 'highlighter';
-    cur = { t: hl ? 'hl' : 'pen', k: hl ? undefined : settings.penKind, c: hl ? settings.hlColor : settings.penColor, w: WIDTHS[settings.tool][settings.width[settings.tool]], p: [x, y, pressureOf(e)] };
-    overlay = document.createElement('canvas'); overlay.width = cv.width; overlay.height = cv.height;
-    overlay.style.pointerEvents = 'none';
-    cv.parentNode.append(overlay); drawLive();
+    const tool = settings.tool;
+    if (tool === 'lasso') {
+      const hit = ed.sel && ed.sel.pg === pg ? selHit(x, y) : null;
+      if (hit) { mode = 'drag'; drag = { kind: hit, x0: x, y0: y, box: { ...ed.sel.box } }; return; }
+      clearSel(); mode = 'lasso'; lasso = [[x, y]]; makeOverlay(); drawLive(); return;
+    }
+    clearSel();
+    if (tool === 'eraser') { mode = 'erase'; before = pg.strokes.slice(); eraseAt(pg, x, y); return; }
+    const hl = tool === 'highlighter';
+    mode = 'draw';
+    cur = { t: hl ? 'hl' : 'pen', c: hl ? settings.hlColor : settings.penColor, w: WIDTHS[tool][settings.width[tool]], p: [x, y, pressureOf(e)] };
+    if (!hl) cur.k = settings.penKind;
+    makeOverlay(); drawLive();
   });
 
   cv.addEventListener('pointermove', (e) => {
-    if (e.pointerId !== pid) return;
-    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
-    for (const ev of (evs.length ? evs : [e])) {
+    if (e.pointerId !== pid || !mode) return;
+    const evs = (e.getCoalescedEvents && e.getCoalescedEvents().length) ? e.getCoalescedEvents() : [e];
+    if (mode === 'drag') { const [x, y] = toPage(e); dragSel(drag, x, y); return; }
+    for (const ev of evs) {
       const [x, y] = toPage(ev);
-      if (erased) { eraseAt(pg, x, y, erased); continue; }
+      if (mode === 'erase') { eraseAt(pg, x, y); continue; }
+      if (mode === 'lasso') { const l = lasso[lasso.length - 1]; if (Math.hypot(x - l[0], y - l[1]) > 4) lasso.push([x, y]); continue; }
       const p = cur.p, lx = p[p.length - 3], ly = p[p.length - 2];
       if (Math.hypot(x - lx, y - ly) < 0.8) continue;
       p.push(x, y, pressureOf(ev));
     }
-    if (cur && !raf) raf = requestAnimationFrame(drawLive);
+    if (overlay && !raf) raf = requestAnimationFrame(drawLive);
   });
 
   const end = (e) => {
     if (e.pointerId !== pid) return;
-    pid = null;
-    if (erased) {
-      if (erased.length) pushUndo({ pageId: pg.id, removed: erased });
-      erased = null; return;
-    }
-    if (cur) {
-      pg.strokes.push(cur);
-      pushUndo({ pageId: pg.id, added: [cur] });
-      cur = null;
-      if (overlay) { overlay.remove(); overlay = null; }
-      renderPage(pg); scheduleSave(pg);
-    }
+    if (mode === 'erase') { if (before.length !== pg.strokes.length || before.some((s, i) => s !== pg.strokes[i])) commit(pg, before); }
+    else if (mode === 'draw' && cur) { const b = pg.strokes.slice(); pg.strokes.push(cur); commit(pg, b); }
+    else if (mode === 'lasso' && lasso) selectByLasso(pg, lasso);
+    else if (mode === 'drag') { if (drag.raf) cancelAnimationFrame(drag.raf); if (drag.result) replaceSel(drag.result); }
+    cleanup();
   };
   cv.addEventListener('pointerup', end);
   cv.addEventListener('pointercancel', end);
 }
 
-// 筆劃橡皮擦：碰到的整條筆劃會被刪除
-function eraseAt(pg, x, y, erased) {
+// 存一筆可復原的變更（筆劃物件不會被修改，只會被替換）
+function commit(pg, before) {
+  pushUndo({ pageId: pg.id, before, after: pg.strokes.slice() });
+  renderPage(pg); scheduleSave(pg);
+}
+
+// 橡皮擦：整條模式刪掉碰到的筆劃；局部模式只擦掉碰到的那一段
+function eraseAt(pg, x, y) {
   const r = WIDTHS.eraser[settings.width.eraser] / 2;
+  const partial = settings.eraserKind !== 'stroke';
   let changed = false;
-  for (let i = pg.strokes.length - 1; i >= 0; i--) {
-    const st = pg.strokes[i], p = st.p, hit = r + st.w / 2;
-    let found = false;
+  const out = [];
+  for (const st of pg.strokes) {
+    const hitR = r + st.w / 2, p = st.p;
+    let hit = false;
     for (let k = 0; k < p.length; k += 3) {
-      const ax = p[k], ay = p[k + 1];
-      const bx = k + 3 < p.length ? p[k + 3] : ax, by = k + 3 < p.length ? p[k + 4] : ay;
-      if (distSeg(x, y, ax, ay, bx, by) <= hit) { found = true; break; }
+      const bx = k + 3 < p.length ? p[k + 3] : p[k], by = k + 3 < p.length ? p[k + 4] : p[k + 1];
+      if (distSeg(x, y, p[k], p[k + 1], bx, by) <= hitR) { hit = true; break; }
     }
-    if (found) { erased.push({ stroke: st, index: i }); pg.strokes.splice(i, 1); changed = true; }
+    if (!hit) { out.push(st); continue; }
+    changed = true;
+    if (!partial) continue;
+    // 先把點加密，再把落在橡皮擦範圍內的點切掉
+    const dense = densify(p, 2), pieces = [];
+    let piece = [];
+    for (let k = 0; k < dense.length; k += 3) {
+      if (Math.hypot(dense[k] - x, dense[k + 1] - y) <= r + st.w / 4) { if (piece.length >= 6) pieces.push(piece); piece = []; }
+      else piece.push(dense[k], dense[k + 1], dense[k + 2]);
+    }
+    if (piece.length >= 6) pieces.push(piece);
+    for (const pp of pieces) out.push({ ...st, p: pp });
   }
-  if (changed) { renderPage(pg); scheduleSave(pg); }
+  if (changed) { pg.strokes = out; renderPage(pg); scheduleSave(pg); }
+}
+function densify(p, step) {
+  const out = [p[0], p[1], p[2]];
+  for (let k = 3; k < p.length; k += 3) {
+    const ax = p[k - 3], ay = p[k - 2], bx = p[k], by = p[k + 1];
+    const n = Math.max(1, Math.ceil(Math.hypot(bx - ax, by - ay) / step));
+    for (let i = 1; i <= n; i++) { const t = i / n; out.push(ax + (bx - ax) * t, ay + (by - ay) * t, p[k - 1] + (p[k + 2] - p[k - 1]) * t); }
+  }
+  return out;
 }
 function distSeg(px, py, ax, ay, bx, by) {
   const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
@@ -520,35 +611,200 @@ function distSeg(px, py, ax, ay, bx, by) {
   return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
 
+// ---------- 套索選取 ----------
+function inPoly(x, y, poly) {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c;
+  }
+  return c;
+}
+function bboxOf(strokes) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const st of strokes) for (let k = 0; k < st.p.length; k += 3) {
+    const h = st.w / 2;
+    x0 = Math.min(x0, st.p[k] - h); y0 = Math.min(y0, st.p[k + 1] - h);
+    x1 = Math.max(x1, st.p[k] + h); y1 = Math.max(y1, st.p[k + 1] + h);
+  }
+  return { x: x0 - 8, y: y0 - 8, w: x1 - x0 + 16, h: y1 - y0 + 16 };
+}
+function selectByLasso(pg, poly) {
+  if (poly.length < 3) return;
+  const picked = pg.strokes.filter(st => {
+    const n = st.p.length / 3; let inside = 0;
+    for (let k = 0; k < st.p.length; k += 3) if (inPoly(st.p[k], st.p[k + 1], poly)) inside++;
+    return inside / n >= 0.6;
+  });
+  if (!picked.length) { toast('沒有圈到筆跡'); return; }
+  ed.sel = { pg, strokes: picked, box: bboxOf(picked) };
+  showSelBox();
+}
+const HANDLE = 22;  // 縮放把手大小（螢幕 px）
+function selHit(x, y) {
+  const b = ed.sel.box, hr = HANDLE / ed.scale;
+  if (Math.hypot(x - (b.x + b.w), y - (b.y + b.h)) <= hr * 1.4) return 'scale';
+  if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return 'move';
+  return null;
+}
+function transformStrokes(strokes, fn, wk = 1) {
+  return strokes.map(st => {
+    const p = st.p.slice();
+    for (let k = 0; k < p.length; k += 3) { const [nx, ny] = fn(p[k], p[k + 1]); p[k] = nx; p[k + 1] = ny; }
+    return { ...st, p, w: st.w * wk };
+  });
+}
+function dragSel(drag, x, y) {
+  const b0 = drag.box, sel = ed.sel;
+  let fn, wk = 1, box;
+  if (drag.kind === 'move') {
+    const dx = x - drag.x0, dy = y - drag.y0;
+    fn = (px, py) => [px + dx, py + dy];
+    box = { x: b0.x + dx, y: b0.y + dy, w: b0.w, h: b0.h };
+  } else {
+    const k = Math.max(0.15, Math.max((x - b0.x) / b0.w, (y - b0.y) / b0.h));
+    fn = (px, py) => [b0.x + (px - b0.x) * k, b0.y + (py - b0.y) * k];
+    wk = k; box = { x: b0.x, y: b0.y, w: b0.w * k, h: b0.h * k };
+  }
+  drag.result = transformStrokes(sel.strokes, fn, wk);
+  sel.box = box;
+  if (!drag.raf) drag.raf = requestAnimationFrame(() => {
+    drag.raf = 0; renderPage(sel.pg, { hide: new Set(sel.strokes), show: drag.result }); updateSelBox();
+  });
+}
+function replaceSel(newStrokes) {
+  const sel = ed.sel, pg = sel.pg, before = pg.strokes.slice();
+  const map = new Map(sel.strokes.map((s, i) => [s, newStrokes[i]]));
+  pg.strokes = pg.strokes.map(s => map.get(s) || s);
+  sel.strokes = newStrokes; sel.box = bboxOf(newStrokes);
+  commit(pg, before); updateSelBox();
+}
+function recolorSel(c) {
+  if (!ed.sel) { toast('先用套索圈選筆跡，再點顏色'); return; }
+  replaceSel(ed.sel.strokes.map(st => ({ ...st, c })));
+}
+function showSelBox() {
+  const el = ed.pageEls.get(ed.sel.pg.id);
+  let box = el.querySelector('.sel-box');
+  if (!box) {
+    box = document.createElement('div'); box.className = 'sel-box';
+    box.innerHTML = `<div class="sel-menu"><button data-a="copy">複製</button><button data-a="del">刪除</button><button data-a="done">完成</button></div><i class="sel-handle"></i>`;
+    box.querySelector('.sel-menu').addEventListener('click', (e) => {
+      const a = e.target.dataset.a; if (!a || !ed.sel) return;
+      const pg = ed.sel.pg;
+      if (a === 'del') { const b = pg.strokes.slice(), set = new Set(ed.sel.strokes); pg.strokes = pg.strokes.filter(s => !set.has(s)); clearSel(); commit(pg, b); }
+      if (a === 'copy') {
+        const copies = transformStrokes(ed.sel.strokes, (x, y) => [x + 30, y + 30]);
+        const b = pg.strokes.slice(); pg.strokes.push(...copies);
+        ed.sel.strokes = copies; ed.sel.box = bboxOf(copies); commit(pg, b); updateSelBox();
+      }
+      if (a === 'done') clearSel();
+    });
+    el.append(box);
+  }
+  updateSelBox();
+}
+function updateSelBox() {
+  if (!ed.sel) return;
+  const el = ed.pageEls.get(ed.sel.pg.id), box = el && el.querySelector('.sel-box');
+  if (!box) return;
+  const b = ed.sel.box, s = ed.scale;
+  Object.assign(box.style, { left: b.x * s + 'px', top: b.y * s + 'px', width: b.w * s + 'px', height: b.h * s + 'px' });
+}
+function clearSel() {
+  if (!ed.sel) return;
+  const el = ed.pageEls.get(ed.sel.pg.id), box = el && el.querySelector('.sel-box');
+  if (box) box.remove();
+  ed.sel = null;
+}
+
 // ---------- 復原 / 重做 ----------
 function pushUndo(a) { ed.undo.push(a); if (ed.undo.length > 200) ed.undo.shift(); ed.redo = []; updateUndoButtons(); }
 function updateUndoButtons() { $('#btn-undo').disabled = !ed.undo.length; $('#btn-redo').disabled = !ed.redo.length; }
 function applyAction(a, reverse) {
   const pg = ed.pages.find(p => p.id === a.pageId); if (!pg) return;
-  // 撤銷「新增」= 移除；撤銷「刪除」= 放回原位置
-  if (a.added) {
-    if (reverse) for (const st of a.added) { const i = pg.strokes.indexOf(st); if (i >= 0) pg.strokes.splice(i, 1); }
-    else pg.strokes.push(...a.added);
-  }
-  if (a.removed) {
-    if (reverse) [...a.removed].reverse().forEach(({ stroke, index }) => pg.strokes.splice(index, 0, stroke));
-    else a.removed.forEach(({ stroke }) => { const i = pg.strokes.indexOf(stroke); if (i >= 0) pg.strokes.splice(i, 1); });
-  }
+  clearSel();
+  pg.strokes = (reverse ? a.before : a.after).slice();
   renderPage(pg); scheduleSave(pg);
   const el = ed.pageEls.get(pg.id);
-  if (el && !el.firstChild) el.scrollIntoView({ block: 'center' });
+  if (el && !el.querySelector('canvas')) el.scrollIntoView({ block: 'center' });
 }
 $('#btn-undo').onclick = () => { const a = ed.undo.pop(); if (!a) return; applyAction(a, true); ed.redo.push(a); updateUndoButtons(); };
 $('#btn-redo').onclick = () => { const a = ed.redo.pop(); if (!a) return; applyAction(a, false); ed.undo.push(a); updateUndoButtons(); };
 
-// ---------- 新增頁面 ----------
+// ---------- 頁面：新增、縮圖、排序、刪除 ----------
+function currentPageIndex() {
+  const wrap = $('#pages'); const mid = wrap.scrollTop + wrap.clientHeight / 2;
+  let idx = 0;
+  ed.pages.forEach((pg, i) => { const el = ed.pageEls.get(pg.id); if (el && el.offsetTop <= mid) idx = i; });
+  return idx;
+}
+async function savePageOrder() {
+  ed.nb.pageIds = ed.pages.map(p => p.id); ed.nb.updated = Date.now();
+  await DB.put('items', ed.nb);
+}
+async function insertPage(index, strokes = []) {
+  const pg = { id: uid(), notebookId: ed.nb.id, paper: ed.nb.paper, tone: ed.nb.tone, strokes };
+  ed.pages.splice(index, 0, pg);
+  await DB.put('pages', pg); await savePageOrder();
+  addPageEl(pg, index); updateIndicator();
+  return pg;
+}
 $('#btn-addpage').onclick = async () => {
-  const pg = { id: uid(), notebookId: ed.nb.id, paper: ed.nb.paper, tone: ed.nb.tone, strokes: [] };
-  ed.pages.push(pg); ed.nb.pageIds.push(pg.id); ed.nb.updated = Date.now();
-  await DB.put('pages', pg); await DB.put('items', ed.nb);
-  addPageEl(pg); updateIndicator();
+  const pg = await insertPage(currentPageIndex() + 1);
   ed.pageEls.get(pg.id).scrollIntoView({ behavior: 'smooth', block: 'start' });
+  toast('已在目前頁面後面新增一頁');
 };
+function scrollToPage(i) { const el = ed.pageEls.get(ed.pages[i].id); if (el) el.scrollIntoView({ block: 'start' }); }
+
+$('#btn-thumbs').onclick = () => { $('#thumbs').classList.contains('hidden') ? openThumbs() : closeThumbs(); };
+function closeThumbs() { if ($('#thumbs').classList.contains('hidden')) return; $('#thumbs').classList.add('hidden'); $('#btn-thumbs').classList.remove('on'); refit(); }
+// 側邊欄開關後，頁面重新符合寬度
+function refit() {
+  if (!ed.nb) return;
+  ed.base = Math.min($('#pages').clientWidth, 1100) / PAGE_W; computeScale();
+  for (const el of ed.pageEls.values()) { el.style.width = PAGE_W * ed.scale + 'px'; el.style.height = PAGE_H * ed.scale + 'px'; }
+  updateSelBox(); rerenderCanvases();
+}
+function openThumbs() {
+  const wasHidden = $('#thumbs').classList.contains('hidden');
+  $('#thumbs').classList.remove('hidden'); $('#btn-thumbs').classList.add('on');
+  if (wasHidden) refit();
+  const list = $('#thumb-list'); list.innerHTML = '';
+  const cur = currentPageIndex();
+  ed.pages.forEach((pg, i) => {
+    const item = document.createElement('div'); item.className = 'thumb' + (i === cur ? ' on' : '');
+    const cv = document.createElement('canvas'); cv.width = 150; cv.height = Math.round(150 * PAGE_H / PAGE_W);
+    const ctx = cv.getContext('2d'), s = 150 / PAGE_W;
+    drawPaper(ctx, pg.paper, s, pg.tone); for (const st of pg.strokes) drawStroke(ctx, st, s);
+    const cap = document.createElement('div'); cap.className = 'thumb-cap';
+    cap.innerHTML = `<span>${i + 1}</span>`;
+    const more = document.createElement('button'); more.textContent = '⋯';
+    more.onclick = (e) => { e.stopPropagation(); pageMenu(i); };
+    cap.append(more);
+    cv.onclick = () => { scrollToPage(i); if (window.innerWidth < 700) closeThumbs(); else openThumbs(); };
+    item.append(cv, cap); list.append(item);
+  });
+}
+function pageMenu(i) {
+  const pg = ed.pages[i];
+  const reorder = async (to) => {
+    const [p] = ed.pages.splice(i, 1); ed.pages.splice(to, 0, p);
+    await savePageOrder(); layoutPages(); openThumbs(); scrollToPage(to);
+  };
+  showMenu(`第 ${i + 1} 頁`, [
+    ['在後面插入新頁面', async () => { await insertPage(i + 1); openThumbs(); scrollToPage(i + 1); }],
+    ['複製這一頁', async () => { await insertPage(i + 1, pg.strokes.map(s => ({ ...s }))); openThumbs(); scrollToPage(i + 1); }],
+    ...(i > 0 ? [['往前移', () => reorder(i - 1)]] : []),
+    ...(i < ed.pages.length - 1 ? [['往後移', () => reorder(i + 1)]] : []),
+    ...(ed.pages.length > 1 ? [['刪除這一頁', () => showMenu(`確定刪除第 ${i + 1} 頁？`, [
+      ['刪除', async () => {
+        ed.pages.splice(i, 1); await DB.del('pages', pg.id); await savePageOrder();
+        ed.undo = ed.undo.filter(a => a.pageId !== pg.id); ed.redo = ed.redo.filter(a => a.pageId !== pg.id); updateUndoButtons();
+        layoutPages(); openThumbs(); scrollToPage(Math.min(i, ed.pages.length - 1)); toast('已刪除頁面');
+      }, 'danger']]), 'danger']] : []),
+  ]);
+}
 
 // ---------- 儲存 ----------
 function scheduleSave(pg) {
@@ -557,36 +813,61 @@ function scheduleSave(pg) {
 }
 async function savePage(pg) {
   ed.saveTimers.delete(pg.id);
+  if (!ed.pages.includes(pg)) return;
   await DB.put('pages', pg);
   ed.nb.updated = Date.now(); await DB.put('items', ed.nb);
 }
 async function flushSaves() {
-  const ids = [...ed.saveTimers.keys()];
-  for (const id of ids) { clearTimeout(ed.saveTimers.get(id)); const pg = ed.pages.find(p => p.id === id); if (pg) await savePage(pg); }
+  for (const id of [...ed.saveTimers.keys()]) { clearTimeout(ed.saveTimers.get(id)); const pg = ed.pages.find(p => p.id === id); if (pg) await savePage(pg); }
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushSaves(); });
 
 // ---------- 頁碼 ----------
-function updateIndicator() {
-  const wrap = $('#pages'); const mid = wrap.scrollTop + wrap.clientHeight / 2;
-  let idx = 0;
-  ed.pages.forEach((pg, i) => { const el = ed.pageEls.get(pg.id); if (el && el.offsetTop <= mid) idx = i; });
-  $('#page-ind').textContent = `${idx + 1} / ${ed.pages.length}`;
-}
+function updateIndicator() { $('#page-ind').textContent = `${currentPageIndex() + 1} / ${ed.pages.length}`; }
 $('#pages').addEventListener('scroll', () => requestAnimationFrame(updateIndicator), { passive: true });
 
-// iPad：Apple Pencil 拖曳時不要捲動頁面
-['touchstart', 'touchmove'].forEach(type => $('#pages').addEventListener(type, (e) => {
+// ---------- 手勢：Apple Pencil 不捲動、雙指縮放 ----------
+let pinch = null;
+const fingers = (e) => [...e.touches].filter(t => t.touchType !== 'stylus');
+const pinchInfo = (f) => ({ d: Math.hypot(f[0].clientX - f[1].clientX, f[0].clientY - f[1].clientY), x: (f[0].clientX + f[1].clientX) / 2, y: (f[0].clientY + f[1].clientY) / 2 });
+$('#pages').addEventListener('touchstart', (e) => {
+  const f = fingers(e);
+  if (f.length === 2) {
+    if (ed.cancelTouch) ed.cancelTouch();
+    const i = pinchInfo(f); pinch = { d0: i.d, z0: ed.zoom, x: i.x, y: i.y };
+    e.preventDefault(); return;
+  }
   if (!e.target.closest('.page')) return;
   const stylus = [...e.touches].some(t => t.touchType === 'stylus');
   if (stylus || !settings.pencilOnly) e.preventDefault();
-}, { passive: false }));
+}, { passive: false });
+$('#pages').addEventListener('touchmove', (e) => {
+  const f = fingers(e);
+  if (pinch && f.length === 2) {
+    e.preventDefault();
+    const i = pinchInfo(f), wrap = $('#pages');
+    wrap.scrollLeft -= i.x - pinch.x; wrap.scrollTop -= i.y - pinch.y;   // 雙指同時平移
+    pinch.x = i.x; pinch.y = i.y;
+    setZoom(pinch.z0 * i.d / pinch.d0, i.x, i.y);
+    return;
+  }
+  if (!e.target.closest('.page')) return;
+  const stylus = [...e.touches].some(t => t.touchType === 'stylus');
+  if (stylus || (!settings.pencilOnly && !pinch)) e.preventDefault();
+}, { passive: false });
+$('#pages').addEventListener('touchend', (e) => { if (fingers(e).length < 2) pinch = null; });
+// 阻止 Safari 整頁縮放
+['gesturestart', 'gesturechange'].forEach(t => document.addEventListener(t, (e) => e.preventDefault()));
 
 // 旋轉 iPad 時重新排版
 let resizeT;
 window.addEventListener('resize', () => {
   clearTimeout(resizeT);
-  resizeT = setTimeout(() => { if (ed.nb && !$('#editor').classList.contains('hidden')) { const top = $('#pages').scrollTop / Math.max(1, $('#pages').scrollHeight); layoutPages(); $('#pages').scrollTop = top * $('#pages').scrollHeight; } }, 200);
+  resizeT = setTimeout(() => {
+    if (!ed.nb || $('#editor').classList.contains('hidden')) return;
+    const w = $('#pages'), top = w.scrollTop / Math.max(1, w.scrollHeight);
+    layoutPages(); w.scrollTop = top * w.scrollHeight;
+  }, 200);
 });
 
 // ================= 啟動 =================
