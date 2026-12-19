@@ -216,3 +216,14 @@ input { font: inherit; -webkit-user-select: text; user-select: text; }
   margin: 0; outline: none; white-space: pre-wrap; word-break: break-all; box-sizing: border-box; min-height: 1.5em;
   -webkit-user-select: text; user-select: text;
 }
+
+.rec-bar, .player { position: absolute; left: 50%; transform: translateX(-50%); top: 12px; z-index: 6; display: flex; align-items: center; gap: 12px;
+  background: #1e1e20; color: #fff; padding: 8px 10px 8px 16px; border-radius: 22px; box-shadow: 0 4px 14px rgba(0,0,0,.3); max-width: calc(100% - 300px); }
+.rec-dot { width: 12px; height: 12px; border-radius: 50%; background: #ff3b30; animation: blink 1s infinite; flex-shrink: 0; }
+@keyframes blink { 50% { opacity: .3; } }
+.rec-text { font-size: 14px; color: #ccc; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; direction: rtl; text-align: left; min-width: 0; flex: 1; }
+.rec-bar button, .player button { color: #fff; background: #3a3a3e; border-radius: 14px; padding: 6px 12px; flex-shrink: 0; }
+.player { top: auto; bottom: calc(var(--safe-bottom) + 16px); }
+.player audio { height: 36px; }
+.player span { font-size: 14px; white-space: nowrap; }
+.tb.recording { background: #ff3b30; }

@@ -90,7 +90,7 @@ const DB = {
 let items = [];                 // 所有資料夾與筆記本
 let currentFolder = null;       // 首頁目前所在資料夾
 const settings = Object.assign(
-  { tool: 'pen', hlOnly: false, text: { size: 24, font: 'pingfang', b: false, i: false, align: 'left', lh: 1.4, c: '#1c1c1e', box: 'none' }, penKind: 'fountain', penColor: INKS[2], hlColor: HL_INKS[0], width: { pen: 1, highlighter: 1, eraser: 1 }, pencilOnly: true, customPen: [], customHl: [], eraserKind: 'partial' },
+  { tool: 'pen', hlOnly: false, text: { size: 24, font: 'pingfang', b: false, i: false, align: 'left', lh: 1.4, c: '#1c1c1e', box: 'none' }, penKind: 'fountain', penColor: INKS[2], hlColor: HL_INKS[0], width: { pen: 1, highlighter: 1, eraser: 1 }, pencilOnly: true, customPen: [], customHl: [], eraserKind: 'partial', liveTranscript: true },
   JSON.parse(localStorage.getItem('settings') || '{}')
 );
 const saveSettings = () => localStorage.setItem('settings', JSON.stringify(settings));
@@ -421,6 +421,7 @@ async function openNotebook(id) {
 }
 
 async function closeNotebook() {
+  stopRecording(); $('#player-close').click();
   finishText();
   await flushSaves();
   if (ed.observer) ed.observer.disconnect();
@@ -1325,6 +1326,7 @@ async function backup(onlyIds) {
   for (const it of chosen.filter(i => i.type === 'notebook')) for (const id of it.pageIds) { const p = await DB.get('pages', id); if (p) pages.push(p); }
   const blobIds = new Set();
   for (const p of pages) { if (p.bg) blobIds.add(p.bg); for (const s of p.strokes) if (s.t === 'img') blobIds.add(s.blob); }
+  for (const it of chosen) for (const r of it.recordings || []) blobIds.add(r.id);
   const blobs = [];
   for (const id of blobIds) { const b = await DB.get('blobs', id); if (b) blobs.push({ id, data: await blobToB64(b.blob) }); }
   const data = { app: 'sean-notes', version: 1, created: Date.now(), items: chosen, pages, blobs };
@@ -1356,12 +1358,126 @@ $('#btn-settings').onclick = () => {
   showMenu(`設定與備份（版本 ${APP_VERSION}）` + (last ? `，上次備份：${fmtDate(last)}` : '，還沒備份過'), [
     ['備份全部筆記（存到 Google 雲端硬碟）', () => backup()],
     ['從備份檔還原', () => restore()],
+    [(settings.liveTranscript ? '✓ ' : '') + '錄音時即時轉成文字（效果不好可以關掉）', () => { settings.liveTranscript = !settings.liveTranscript; saveSettings(); toast(settings.liveTranscript ? '已開啟即時轉文字' : '已關閉即時轉文字'); }],
     ['檢查更新並重新載入', async () => { const r = await navigator.serviceWorker?.getRegistration(); if (r) await r.update().catch(() => {}); await flushSaves(); location.reload(); }],
   ]);
 };
 
+// ================= 第 3 步：快速錄音＋即時語音轉文字 =================
+const rec = { mr: null, chunks: [], start: 0, timer: 0, sr: null, transcript: '', interim: '', stream: null };
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const fmtDur = (ms) => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+
+$('#btn-mic').onclick = () => {
+  if (rec.mr) return stopRecording();
+  const list = ed.nb.recordings || [];
+  showMenu('錄音', [
+    ['● 開始錄音', startRecording],
+    [`錄音清單（${list.length}）`, recordingList],
+    [(settings.liveTranscript ? '✓ ' : '') + '錄音時即時轉成文字', () => {
+      settings.liveTranscript = !settings.liveTranscript; saveSettings();
+      toast(settings.liveTranscript ? '已開啟即時轉文字' : '已關閉即時轉文字');
+    }],
+  ]);
+};
+
+async function startRecording() {
+  if (!navigator.mediaDevices || !window.MediaRecorder) return toast('這台裝置不支援錄音');
+  try {
+    rec.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) { return toast('沒有麥克風權限：請到「設定 → Safari → 麥克風」允許'); }
+  const type = MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : (MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '');
+  rec.mr = new MediaRecorder(rec.stream, type ? { mimeType: type } : undefined);
+  rec.chunks = []; rec.transcript = ''; rec.interim = ''; rec.start = Date.now();
+  rec.mr.ondataavailable = (e) => { if (e.data.size) rec.chunks.push(e.data); };
+  rec.mr.onstop = saveRecording;
+  rec.mr.start(1000);
+  $('#rec-bar').classList.remove('hidden'); $('#btn-mic').classList.add('recording');
+  rec.timer = setInterval(updateRecBar, 500); updateRecBar();
+  if (settings.liveTranscript) startTranscribe();
+}
+function updateRecBar() {
+  $('#rec-time').textContent = fmtDur(Date.now() - rec.start);
+  const t = (rec.transcript + rec.interim).trim();
+  $('#rec-text').textContent = settings.liveTranscript ? (t ? t.slice(-60) : (SR ? '正在聽…' : '這台裝置不支援即時轉文字')) : '';
+}
+function startTranscribe() {
+  if (!SR) return;
+  const sr = new SR(); rec.sr = sr;
+  sr.lang = 'zh-TW'; sr.continuous = true; sr.interimResults = true;
+  sr.onresult = (e) => {
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) rec.transcript += r[0].transcript + '。'; else interim += r[0].transcript;
+    }
+    rec.interim = interim; updateRecBar();
+  };
+  sr.onerror = (e) => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') { rec.sr = null; toast('無法使用語音轉文字，錄音照常進行'); } };
+  // iPad 的語音辨識會自己停下來，錄音中就自動重新開始
+  sr.onend = () => { if (rec.mr && rec.sr === sr) { rec.transcript += rec.interim; rec.interim = ''; try { sr.start(); } catch (_) {} } };
+  try { sr.start(); } catch (_) {}
+}
+function stopRecording() {
+  if (!rec.mr) return;
+  const sr = rec.sr; rec.sr = null; if (sr) try { sr.stop(); } catch (_) {}
+  rec.mr.stop(); rec.stream.getTracks().forEach(t => t.stop());
+  clearInterval(rec.timer);
+  $('#rec-bar').classList.add('hidden'); $('#btn-mic').classList.remove('recording');
+}
+async function saveRecording() {
+  const mr = rec.mr; rec.mr = null;
+  const blob = new Blob(rec.chunks, { type: mr.mimeType || 'audio/mp4' });
+  const transcript = (rec.transcript + rec.interim).trim();
+  const id = await saveBlob(blob);
+  const nb = ed.nb; if (!nb) return;
+  nb.recordings = nb.recordings || [];
+  const d = new Date();
+  nb.recordings.push({ id, created: Date.now(), dur: Date.now() - rec.start, transcript, name: `錄音 ${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` });
+  nb.updated = Date.now(); await DB.put('items', nb);
+  if (transcript) showMenu('錄音已儲存', [['把逐字稿加到目前頁面', () => insertTranscript(transcript)], ['先不用', () => {}]]);
+  else toast('錄音已儲存，點麥克風可以看錄音清單');
+}
+$('#rec-stop').onclick = stopRecording;
+
+function insertTranscript(text) {
+  const pg = ed.pages[currentPageIndex()]; if (!pg) return;
+  const before = pg.strokes.slice();
+  const style = { ...settings.text, size: 20, box: 'bg' };
+  const x = 80, bw = PAGE_W - 160;
+  const y = Math.min(pageH(pg) - 200, 100 + pg.strokes.filter(s => s.t === 'text').length * 40);
+  const item = { t: 'text', w: 0, text, ...style, p: [x, y, 0, x + bw, y, 0] };
+  item.p[4] = y + textHeight(item, bw);
+  pg.strokes.push(item); commit(pg, before);
+  toast('已把逐字稿加成文字框，可以用套索移動');
+}
+function recordingList() {
+  const list = (ed.nb.recordings || []).slice().reverse();
+  if (!list.length) return toast('這本筆記還沒有錄音');
+  showMenu('錄音清單', list.map(r => [`▶︎ ${r.name}（${fmtDur(r.dur)}）${r.transcript ? '・有逐字稿' : ''}`, () => recordingMenu(r)]));
+}
+function recordingMenu(r) {
+  showMenu(r.name, [
+    ['播放', () => playRecording(r)],
+    ...(r.transcript ? [['把逐字稿加到目前頁面', () => insertTranscript(r.transcript)]] : []),
+    ['重新命名', async () => { const n = await prompt2('錄音名稱', r.name); if (n) { r.name = n; await DB.put('items', ed.nb); } }],
+    ['分享／儲存音檔', async () => { const b = await DB.get('blobs', r.id); if (b) offerFile(new File([b.blob], `${r.name}.${b.blob.type.includes('webm') ? 'webm' : 'm4a'}`, { type: b.blob.type }), '音檔已準備好'); }],
+    ['刪除這段錄音', () => showMenu(`確定刪除「${r.name}」？`, [['刪除', async () => {
+      ed.nb.recordings = ed.nb.recordings.filter(x => x !== r); await DB.put('items', ed.nb); await DB.del('blobs', r.id); toast('已刪除');
+    }, 'danger']]), 'danger'],
+  ]);
+}
+async function playRecording(r) {
+  const b = await DB.get('blobs', r.id); if (!b) return toast('找不到音檔');
+  const a = $('#rec-audio'); if (a.src) URL.revokeObjectURL(a.src);
+  a.src = URL.createObjectURL(b.blob);
+  $('#player-name').textContent = r.name; $('#player').classList.remove('hidden');
+  a.play().catch(() => {});
+}
+$('#player-close').onclick = () => { const a = $('#rec-audio'); a.pause(); $('#player').classList.add('hidden'); };
+
 // ---------- 版本更新 ----------
-const APP_VERSION = '1.7（2026/12/19）';
+const APP_VERSION = '1.8（2026/12/19）';
 function setupUpdates() {
   if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
   let reloading = false;
