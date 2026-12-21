@@ -12,7 +12,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/icon-180.png">
 <link rel="icon" href="icons/icon-192.png">
-<link rel="stylesheet" href="style.css?v=1.9">
+<link rel="stylesheet" href="style.css?v=2.0">
 </head>
 <body>
 
@@ -58,7 +58,7 @@
     </div>
   </header>
   <div class="ed-body">
-    <div id="thumbs" class="thumbs hidden"><div id="thumb-list"></div></div>
+    <div id="thumbs" class="thumbs hidden"><div id="thumb-tabs" class="thumb-tabs"><button data-t="pages">縮圖</button><button data-t="fav">書籤</button><button data-t="outline">大綱</button></div><div id="thumb-list"></div></div>
     <div id="pages" class="pages"><div id="pages-inner"></div></div>
     <div class="float undo-box">
       <button id="btn-undo" title="復原"><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg></button>
@@ -154,12 +154,15 @@
   </div>
 </div>
 
+<!-- 浮動面板（更多、筆的設定） -->
+<div id="pop-wrap" class="pop-wrap hidden"><div id="pop" class="pop"></div></div>
+
 <div id="toast" class="toast hidden"></div>
 
 <script>
   // 如果程式出錯，直接顯示在畫面上，方便回報
   window.addEventListener('error', function (e) { var t = document.getElementById('toast'); if (t) { t.textContent = '程式錯誤：' + (e.message || e); t.classList.remove('hidden'); } });
 </script>
-<script src="app.js?v=1.9"></script>
+<script src="app.js?v=2.0"></script>
 </body>
 </html>
